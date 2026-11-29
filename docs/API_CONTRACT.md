@@ -85,6 +85,12 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
   ],
   "correct_option_id": "C",
   "explanation": "Tìm kiếm nhị phân chia đôi không gian tìm kiếm ở mỗi bước nên độ phức tạp là O(log n).",
+  "evidence_quote": "Thuật toán tìm kiếm nhị phân trên mảng đã sắp xếp có thời gian thực thi là O(log n).",
+  "distractor_rationales": [
+    {"option_id": "A", "rationale": "O(1) là độ phức tạp của truy cập mảng theo chỉ số, không phải tìm kiếm nhị phân."},
+    {"option_id": "B", "rationale": "O(n) là tìm kiếm tuần tự, duyệt lần lượt từng phần tử."},
+    {"option_id": "D", "rationale": "O(n^2) thường gặp ở thuật toán sắp xếp bậc hai, không phải tìm kiếm nhị phân."}
+  ],
   "source_refs": [
     {
       "doc_id": "doc_xyz789",
@@ -106,8 +112,10 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 | `bloom_level` | `bloom_level` | Trích xuất từ Blueprint/Plan: `remember`, `understand`, `apply`, `analyze`, `evaluate`, `create` |
 | `question` | `stem` | Ánh xạ trực tiếp từ `stem` |
 | `options` (`list[OptionItem]`) | `options` (`list[str]`) | Chuyển đổi: `[{"id": "A", "text": opt[0]}, {"id": "B", "text": opt[1]}, ...]` |
-| `correct_option_id` | `correct_answer` | Tìm index của `correct_answer` trong `options`: `chr(65 + index)` (`"A"`, `"B"`, `"C"`, `"D"`) |
+| `correct_option_id` | `correct_option_id` (prompt M3.P) / `correct_index` / `correct_answer` (QuestGen) | Chuẩn hóa về `"A"`, `"B"`, `"C"`, `"D"`. Nếu có nhiều trường cùng lúc, adapter yêu cầu chúng khớp nhau; lệch nhau sẽ báo lỗi thay vì đoán. |
+| `distractor_rationales` | `distractor_rationales` | Mỗi phần tử gồm `option_id` (A-D) và `rationale`. Khi có, phải phủ đúng 3 đáp án sai, không trùng và không trỏ vào đáp án đúng. Khi shuffle, khóa được remap cùng `correct_option_id`. |
 | `explanation` | `explanation` | Ánh xạ trực tiếp |
+| `evidence_quote` | `evidence_quote` | Trích nguyên văn (tùy chọn) từ nguồn đã dẫn; quality gate kiểm tra chuỗi này nằm trong `ContextSource.content` trước khi nhận câu hỏi. |
 | `source_refs` | `source_ids` | Tra cứu `source_ids` qua bảng `document_units` để lấy `doc_id`, `file_name`, `page`, `snippet`. Nếu chưa có page thì để `null` |
 | `status` | `review.decision` | Ánh xạ: `pending` $\rightarrow$ `draft`; `approved` $\rightarrow$ `accepted`; `rejected` $\rightarrow$ `rejected` |
 
@@ -119,11 +127,16 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 |---|---|---|---|
 | `UNSUPPORTED_FILE_TYPE` | 422 | `documents.validate_payload` bắt lỗi đuôi file không thuộc PDF/DOCX/TXT | Hiển thị thông báo: "Chỉ hỗ trợ file .pdf, .docx, .txt" |
 | `EMPTY_DOCUMENT` | 422 | File 0 byte hoặc không bóc tách được ký tự nào | Hiển thị thông báo: "Tài liệu rỗng hoặc không thể đọc nội dung" |
-| `FILE_TOO_LARGE` | 422 | File vượt quá giới hạn `MAX_UPLOAD` (30MB) | Thông báo file vượt quá dung lượng |
+| `FILE_TOO_LARGE` | 413 / 422 | File vượt quá giới hạn `MAX_FILE_SIZE_BYTES` (20MB, `backend/documents.py`) | Thông báo file vượt quá dung lượng |
 | `COURSE_NOT_FOUND` | 404 | `fetch_or_404(conn, "courses", course_id)` | Điều hướng người dùng về trang chọn môn học |
 | `MODEL_NOT_CONFIGURED` | 500 | `require_model(settings)` hoặc thiếu API Key nhà cung cấp | Thông báo: "Chưa cấu hình API Key cho AI Model" |
 | `MODEL_TIMEOUT` | 504 / 500 | Quá thời gian gọi LLM | Hiển thị nút "Thử lại (Retry)" |
 | `SCHEMA_VALIDATION_ERROR` | 422 / 502 | LLM sinh JSON sai định dạng, thiếu 4 đáp án hoặc đáp án đúng không khớp | Tự động thử sinh lại (regenerate) hoặc thông báo lỗi |
+| `DUPLICATE_DOCUMENT` | 409 | Cùng một file (SHA-256) đã được tải lên đúng môn học đó | Hiển thị tài liệu đã tồn tại, không tải lại |
+| `NO_CONTEXT` | 422 | Retrieval không trả về đoạn nào đủ gần để sinh câu hỏi | Gợi ý tải thêm tài liệu hoặc đổi chủ đề |
+| `QUESTION_NOT_FOUND` | 404 | `question_id` không có trong ngân hàng câu hỏi | Quay lại danh sách câu hỏi |
+| `DUPLICATE_QUESTION` | 409 | Câu hỏi trùng ID hoặc trùng stem trong cùng môn | Bỏ qua và sinh batch mới |
+| `SERVICE_UNAVAILABLE` | 503 | Chưa cấu hình embedding provider / ChromaDB | Kiểm tra biến môi trường và khởi động lại backend |
 
 ---
 
@@ -149,3 +162,68 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
   }
 }
 ```
+
+---
+
+## 7. Endpoint Đã Triển Khai Trong `backend/app.py`
+
+`backend/app.py` là lớp tích hợp mỏng, gọi đúng các module đã có. Mọi endpoint
+dùng response wrapper ở mục 6. Chạy local:
+
+```bash
+uvicorn backend.app:app --reload --port 8000
+```
+
+| Method | Path | Request | Ghi chú |
+|---|---|---|---|
+| `GET` | `/api/health` | — | Trả `status`, `prompt_version`, `question_count` |
+| `GET` | `/api/courses` | — | Danh sách môn học |
+| `POST` | `/api/courses` | `{"name": str, "description": str}` | Trả 201 kèm `id` |
+| `POST` | `/api/courses/{course_id}/documents` | multipart `file` | Parse → chunk → embed → upsert; chặn trùng SHA-256 trong cùng môn (409) |
+| `GET` | `/api/courses/{course_id}/documents` | — | Danh sách tài liệu đã lập chỉ mục |
+| `GET` | `/api/courses/{course_id}/search` | `?q=...&top_k=5&neighbor_window=0` | Trả `matches` (citation) và `chunks` (đầy đủ) |
+| `POST` | `/api/courses/{course_id}/questions/generate` | xem bên dưới | Retrieval → prompt → quality gate → lưu `draft` |
+| `GET` | `/api/courses/{course_id}/questions` | `?status=draft\|accepted\|rejected` | Lọc theo trạng thái duyệt |
+| `GET` | `/api/questions/{question_id}` | — | Một câu hỏi |
+| `PATCH` | `/api/questions/{question_id}/review` | `{"status": "accepted"\|"rejected"}` | Câu `accepted` bắt buộc có `source_refs` |
+
+### 7.1. Sinh câu hỏi
+
+```json
+{
+  "count": 3,
+  "bloom_level": "understand",
+  "difficulty": "medium",
+  "concept": "tìm kiếm nhị phân",
+  "query": "tìm kiếm nhị phân",
+  "concept_ids": ["concept_binary_search"],
+  "language": "vi"
+}
+```
+
+- `count` bị chặn ở `MAX_QUESTIONS_PER_REQUEST` (10) của prompt; muốn nhiều hơn
+  phải gọi nhiều batch.
+- `query` mặc định là `concept`, sau đó là tên môn học.
+- `existing_stems` của môn được truyền vào quality gate, nên chạy lại cùng một
+  prompt không tạo câu trùng.
+- Response `data`:
+
+```json
+{
+  "questions": [ { "...": "TargetMCQuestion" } ],
+  "rejected": [ {"index": 1, "reason": "duplicate question stem"} ],
+  "refusal_reason": "",
+  "generation": {
+    "provider": "ollama",
+    "model": "qwen2.5",
+    "prompt_version": "mcq-v1.1",
+    "source_count": 5
+  }
+}
+```
+
+### 7.2. Trạng thái lưu trữ
+
+`CourseCatalog` và `InMemoryQuestionBank` là implementation tham chiếu, chưa
+phải database. `create_app(services=...)` nhận repository thay thế, nên khi nhóm
+chốt SQLite/PostgreSQL chỉ cần viết lớp mới cùng interface thay vì sửa route.

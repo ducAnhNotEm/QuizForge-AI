@@ -34,9 +34,13 @@ Provider-specific base URLs can be overridden with `GEMINI_API_BASE_URL`,
 `OPENAI_API_BASE_URL`, and `OLLAMA_BASE_URL`.
 
 The prompt-size check uses the project's conservative character-based token
-estimate. It is a guardrail, not a substitute for each model's tokenizer. The
-generation function returns raw model output and source metadata; SV3's quality
-gate remains responsible for parsing and validating the question JSON.
+estimate. It is a guardrail, not a substitute for each model's tokenizer.
+`generate_questions` returns raw model output and source metadata, while
+`generate_validated_questions` also runs the deterministic quality gate in
+`backend.quality_gate`: it extracts the JSON object, verifies that every
+`source_ids` entry exists and that `evidence_quote` appears in the cited source,
+requires the three distractor rationales, rejects positional options and
+duplicate stems, and converts survivors to `TargetMCQuestion`.
 
 ## Python usage
 
@@ -54,4 +58,24 @@ async with LLMClient.from_env() as llm:
         llm_client=llm,
     )
     # Pass result.raw_output and result.source_refs to the quality gate.
+```
+
+To run generation and the quality gate together:
+
+```python
+from backend.generation import generate_validated_questions
+
+async with LLMClient.from_env() as llm:
+    outcome = await generate_validated_questions(
+        retrieved_chunks,
+        course_name="Cấu trúc dữ liệu",
+        course_id="course_cntt_01",
+        bloom_level="understand",
+        difficulty="medium",
+        count=3,
+        llm_client=llm,
+    )
+    accepted = outcome.quality.questions
+    rejected = outcome.quality.rejected  # index + reason + raw payload
+    refusal_reason = outcome.quality.refusal_reason
 ```

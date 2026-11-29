@@ -34,3 +34,36 @@ Dự án tham khảo kiến trúc từ [QuestGen-AI-Agent](https://github.com/cR
 - **Backend:** FastAPI, Python 3.11+, Uvicorn, Pydantic v2
 - **Vector & RAG:** LangChain / LlamaIndex, ChromaDB
 - **LLM:** Google Gemini / OpenAI / Ollama
+
+---
+
+## ▶️ Chạy Backend
+
+```bash
+pip install -r requirements.txt
+uvicorn backend.app:app --reload --port 8000
+```
+
+Kiểm tra nhanh: `GET http://127.0.0.1:8000/api/health`.
+
+Biến môi trường tối thiểu (mặc định dùng Ollama local):
+
+| Biến | Ý nghĩa |
+|---|---|
+| `QUIZFORGE_LLM_PROVIDER` | `ollama` (mặc định), `gemini`, `openai` |
+| `QUIZFORGE_LLM_MODEL` | Tên model sinh câu hỏi, ví dụ `qwen2.5` |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | Chỉ cần khi chọn provider tương ứng |
+| `OLLAMA_BASE_URL` | Mặc định `http://127.0.0.1:11434` |
+| `QUIZFORGE_EMBEDDING_MODEL` | Model nhúng, mặc định `embeddinggemma` |
+| `QUIZFORGE_CHROMA_PATH` | Thư mục lưu ChromaDB |
+| `QUIZFORGE_CORS_ORIGINS` | Danh sách origin frontend, phân tách bằng dấu phẩy |
+
+Chạy test (không cần mạng, không cần Chroma):
+
+```bash
+python -m pytest -q
+```
+
+Luồng MVP đã nối: tạo môn → tải tài liệu → tìm kiếm → sinh câu hỏi (quality
+gate + chống trùng) → duyệt `accepted`/`rejected`. Đặc tả chi tiết ở
+[`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) mục 7.
