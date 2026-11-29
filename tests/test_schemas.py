@@ -1,9 +1,13 @@
+from datetime import datetime, timezone
+
 import pytest
 from pydantic import ValidationError
 
 from backend.schemas import (
+    AttemptRecord,
     BloomLevel,
     DifficultyLevel,
+    DistractorRationale,
     OptionItem,
     QuestionStatus,
     RetrievalResult,
@@ -136,6 +140,24 @@ def test_reverse_adapter_round_trip():
     assert correct_text(q2) == correct_text(q) and [o.text for o in q2.options] == [o.text for o in q.options]
 
 
+def test_reverse_adapter_preserves_evidence_quote():
+    q = convert(qg(evidence_quote="Hà Nội là thủ đô của Việt Nam."), shuffle=False)
+    back = target_to_questgen(q)
+    assert back["evidence_quote"] == "Hà Nội là thủ đô của Việt Nam."
+
+
+def test_reverse_adapter_normalizes_non_standard_option_order():
+    q = convert(shuffle=False)
+    reordered = q.model_copy(
+        update={"options": [q.options[1], q.options[0], q.options[2], q.options[3]]}
+    )
+    back = target_to_questgen(reordered)
+    assert back["options"][0] == "Hà Nội"
+    assert back["correct_option_id"] == "A" and back["correct_index"] == 0
+    q2 = questgen_to_target_schema(back, "q1", "course1", {"c1": SOURCES["s1"]}, shuffle=False)
+    assert correct_text(q2) == "Hà Nội"
+
+
 def test_retrieved_chunk_to_source_reference_and_result():
     chunk = RetrievedChunk(chunk_id="c9", doc_id="d", course_id="c", file_name="f.pdf", page=None,
                            chunk_index=4, content="nội dung " * 100, distance=0.2, score=0.8)
@@ -143,3 +165,99 @@ def test_retrieved_chunk_to_source_reference_and_result():
     assert ref.chunk_id == "c9" and ref.page is None and len(ref.snippet) <= 61
     result = RetrievalResult.from_chunks(course_id="c", query="q", chunks=[chunk])
     assert len(result.matches) == len(result.chunks) == 1
+
+
+def test_prompt_rationales_stay_attached_after_shuffle():
+    data = qg(
+        correct_option_id="A",
+        distractor_rationales=[
+            {"option_id": "B", "rationale": "Huế không phải thủ đô."},
+            {"option_id": "C", "rationale": "Đà Nẵng không phải thủ đô."},
+            {"option_id": "D", "rationale": "Cần Thơ không phải thủ đô."},
+        ],
+    )
+    data.pop("correct_answer")
+    q = convert(data)
+
+    assert correct_text(q) == "Hà Nội"
+    rationale_by_text = {
+        option.text: item.rationale
+        for option in q.options
+        for item in q.distractor_rationales
+        if item.option_id == option.id
+    }
+    assert rationale_by_text == {
+        "Huế": "Huế không phải thủ đô.",
+        "Đà Nẵng": "Đà Nẵng không phải thủ đô.",
+        "Cần Thơ": "Cần Thơ không phải thủ đô.",
+    }
+
+
+def test_rationale_cannot_target_the_correct_option():
+    data = qg(
+        distractor_rationales=[
+            {"option_id": "A", "rationale": "Đây là đáp án đúng."},
+            {"option_id": "C", "rationale": "Sai."},
+            {"option_id": "D", "rationale": "Sai."},
+        ]
+    )
+    with pytest.raises(ValueError, match="correct option"):
+        convert(data)
+
+
+def test_rationales_must_cover_every_wrong_option_once():
+    data = qg(
+        distractor_rationales=[
+            {"option_id": "B", "rationale": "Sai."},
+            {"option_id": "B", "rationale": "Sai lần nữa."},
+            {"option_id": "C", "rationale": "Sai."},
+        ]
+    )
+    with pytest.raises(ValueError, match="Duplicate"):
+        convert(data)
+
+
+def test_target_schema_validates_rationale_coverage_directly():
+    with pytest.raises(ValidationError, match="cover every wrong option"):
+        TargetMCQuestion(
+            id="q",
+            course_id="c",
+            question="Câu hỏi đủ dài để hợp lệ?",
+            options=[OptionItem(id=i, text=t) for i, t in zip("ABCD", ["1", "2", "3", "4"])],
+            correct_option_id="A",
+            explanation="Giải thích đủ dài.",
+            distractor_rationales=[DistractorRationale(option_id="B", rationale="Sai.")],
+        )
+
+
+def test_attempt_record_requires_selection_unless_dont_know():
+    base = dict(
+        learner_id="l1",
+        question_id="q1",
+        is_correct=False,
+        difficulty=DifficultyLevel.EASY,
+        bloom_level=BloomLevel.REMEMBER,
+    )
+    with pytest.raises(ValidationError, match="selected_option_id is required"):
+        AttemptRecord(**base)
+
+    attempt = AttemptRecord(
+        **base,
+        dont_know=True,
+        confidence=0.2,
+        thinking="Không nhớ kiến thức này.",
+        served_at=datetime.now(timezone.utc),
+        first_attempt=False,
+        hint_rung=1,
+        miss_class="recall_gap",
+    )
+    assert attempt.selected_option_id is None and attempt.dont_know
+    assert attempt.hint_rung == 1 and attempt.first_attempt is False
+
+    with pytest.raises(ValidationError, match="must be None"):
+        AttemptRecord(**base, dont_know=True, selected_option_id="A")
+    with pytest.raises(ValidationError, match="must be False"):
+        AttemptRecord(**{**base, "is_correct": True}, dont_know=True)
+
+    answered = AttemptRecord(**base, selected_option_id=" b ", confidence=0.8)
+    assert answered.selected_option_id == "B"

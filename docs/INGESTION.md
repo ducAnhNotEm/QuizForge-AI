@@ -32,7 +32,7 @@ they are omitted:
 | `QUIZFORGE_EMBEDDING_BATCH_SIZE` | `16` | Chunks per embedding request |
 | `QUIZFORGE_EMBEDDING_TIMEOUT_SECONDS` | `90` | Request timeout |
 | `QUIZFORGE_CHROMA_PATH` | `backend/data/chroma` | Persistent Chroma data directory |
-| `QUIZFORGE_CHROMA_COLLECTION` | `quizforge_chunks_v1` | Chroma collection name |
+| `QUIZFORGE_CHROMA_COLLECTION` | `quizforge_chunks_v2` | Chroma collection name |
 
 Chroma data is stored locally under `backend/data/chroma`, which is ignored by
 Git through the existing `data/` ignore rule.

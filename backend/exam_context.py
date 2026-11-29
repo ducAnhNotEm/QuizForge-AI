@@ -25,6 +25,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
+from backend.mcq_parsing import make_snippet
 from backend.schemas import RetrievedChunk
 
 # --------------------------------------------------------------------------- #
@@ -185,6 +186,26 @@ def find_evidence(
         if needle in normalize_for_match(src.content):
             return True
     return False
+
+
+def sources_to_lookup(
+    sources: Sequence[ContextSource], *, max_snippet_chars: int = 300
+) -> dict[str, dict]:
+    """Build the ``source_lookup`` table expected by ``questgen_to_target_schema``.
+
+    Keys are the prompt's ``source_id`` values ("S1", "S2", ...), so a model's
+    ``source_ids`` can be resolved without the caller re-implementing the mapping.
+    """
+    return {
+        source.source_id: {
+            "doc_id": source.doc_id,
+            "file_name": source.file_name,
+            "page": source.page,
+            "snippet": make_snippet(source.content, max_snippet_chars),
+            "chunk_id": source.chunk_id,
+        }
+        for source in sources
+    }
 
 
 # --------------------------------------------------------------------------- #

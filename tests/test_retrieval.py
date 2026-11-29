@@ -211,6 +211,94 @@ def test_retrieval_skips_malformed_rows_without_fabricating_citations() -> None:
     assert [match.doc_id for match in result.matches] == ["doc"]
 
 
+def test_retrieve_returns_full_chunks_for_generation() -> None:
+    retriever, _, _ = _retriever(
+        _result(
+            (
+                "Binary search has O(log n) complexity.",
+                {
+                    "course_id": "course-a",
+                    "doc_id": "doc-1",
+                    "chunk_id": "chunk-7",
+                    "chunk_index": 3,
+                    "file_name": "algorithms.pdf",
+                    "page": 12,
+                },
+                0.18,
+            )
+        )
+    )
+
+    result = retriever.retrieve(query="q", course_id="course-a")
+
+    assert len(result.chunks) == 1
+    chunk = result.chunks[0]
+    assert chunk.chunk_id == "chunk-7"
+    assert chunk.chunk_index == 3
+    assert chunk.content.startswith("Binary search")
+    assert chunk.score == pytest.approx(0.82)
+    assert result.matches[0].chunk_id == "chunk-7"
+
+
+def test_retrieve_supports_min_score_and_neighbor_expansion() -> None:
+    class NeighborStore(FakeStore):
+        def get_neighbors(
+            self, *, course_id, doc_id, chunk_index, window=1, include_self=False
+        ):
+            return [
+                RetrievedChunk(
+                    chunk_id=f"{doc_id}-{chunk_index + 1}",
+                    doc_id=doc_id,
+                    course_id=course_id,
+                    file_name="algorithms.pdf",
+                    page=None,
+                    chunk_index=chunk_index + 1,
+                    content="Neighbour context.",
+                )
+            ]
+
+    store = NeighborStore(
+        _result(
+            (
+                "strong hit",
+                {
+                    "course_id": "course-a",
+                    "doc_id": "doc-1",
+                    "chunk_id": "chunk-1",
+                    "chunk_index": 0,
+                    "file_name": "algorithms.pdf",
+                },
+                0.10,
+            ),
+            (
+                "weak hit",
+                {
+                    "course_id": "course-a",
+                    "doc_id": "doc-1",
+                    "chunk_id": "chunk-2",
+                    "chunk_index": 1,
+                    "file_name": "algorithms.pdf",
+                },
+                0.90,
+            ),
+        )
+    )
+    retriever = CourseRetriever(embedder=FakeEmbedder(), vector_store=store)
+
+    result = retriever.retrieve(
+        query="q", course_id="course-a", min_score=0.5, neighbor_window=1
+    )
+
+    assert [chunk.chunk_id for chunk in result.chunks] == ["chunk-1", "doc-1-1"]
+    assert result.chunks[1].score is None
+
+
+def test_retrieve_rejects_invalid_neighbor_window() -> None:
+    retriever, _, _ = _retriever(_result())
+    with pytest.raises(ValueError):
+        retriever.retrieve(query="q", course_id="course-a", neighbor_window=-1)
+
+
 def test_retrieval_reports_malformed_vector_store_shape() -> None:
     retriever, _, _ = _retriever(
         {

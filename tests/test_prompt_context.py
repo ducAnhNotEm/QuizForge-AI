@@ -251,6 +251,13 @@ def test_prompt_payload_structure():
     assert p.prompt_version == PROMPT_VERSION
     assert [s.source_id for s in p.source_refs] == ["S1", "S2"]
     assert set(p.response_schema["properties"]) == {"questions", "refusal_reason"}
+    question_schema = p.response_schema["properties"]["questions"]["items"]
+    assert "correct_option_id" in question_schema["properties"]
+    assert "correct_index" not in question_schema["properties"]
+    assert question_schema["properties"]["correct_option_id"]["enum"] == ["A", "B", "C", "D"]
+    assert question_schema["properties"]["distractor_rationales"]["items"]["properties"][
+        "option_id"
+    ]["enum"] == ["A", "B", "C", "D"]
     user = p.messages[1]["content"]
     assert "Cấu trúc dữ liệu" in user
     assert "Tìm kiếm nhị phân chia đôi không gian tìm kiếm." in user
@@ -264,6 +271,7 @@ def test_system_prompt_has_core_rules():
         "DỮ LIỆU",  # chống injection
         "evidence_quote",
         "source_ids",
+        "correct_option_id",
         "distractor_rationales",
         "refusal_reason",
         "tất cả các đáp án trên",

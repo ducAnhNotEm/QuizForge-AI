@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any, Protocol, Sequence
 
-from backend.schemas import RetrievalResult, RetrievedChunk, SourceReference
+from backend.schemas import RetrievalResult, RetrievedChunk
 
 
 DEFAULT_TOP_K = 5
@@ -58,6 +58,35 @@ class RetrievalStore(Protocol):
         window: int = 1,
         include_self: bool = False,
     ) -> list[RetrievedChunk]: ...
+
+
+def _expand_neighbors(
+    *,
+    vector_store: RetrievalStore,
+    hits: Sequence[RetrievedChunk],
+    course_id: str,
+    neighbor_window: int,
+) -> list[RetrievedChunk]:
+    """Append neighbouring chunks after ``hits``, deduplicated, in reading order."""
+    chunks: list[RetrievedChunk] = list(hits)
+    if neighbor_window <= 0 or not hits:
+        return chunks
+
+    seen = {chunk.chunk_id for chunk in chunks}
+    extras: list[RetrievedChunk] = []
+    for hit in hits:
+        for neighbor in vector_store.get_neighbors(
+            course_id=course_id,
+            doc_id=hit.doc_id,
+            chunk_index=hit.chunk_index,
+            window=neighbor_window,
+        ):
+            if neighbor.chunk_id not in seen:
+                seen.add(neighbor.chunk_id)
+                extras.append(neighbor)
+    extras.sort(key=lambda chunk: (chunk.doc_id, chunk.chunk_index))
+    chunks.extend(extras)
+    return chunks
 
 
 class CourseRetriever:
@@ -130,8 +159,19 @@ class CourseRetriever:
         top_k: int = DEFAULT_TOP_K,
         max_distance: float | None = None,
         doc_id: str | None = None,
+        min_score: float | None = None,
+        neighbor_window: int = 0,
     ) -> RetrievalResult:
-        """Return thresholded source references for one course-scoped query."""
+        """Return course-scoped citations plus the full retrieved chunks.
+
+        ``matches`` keeps the compact citation view used by the UI; ``chunks``
+        carries the same hits as ``RetrievedChunk`` objects so generation can
+        pass them straight to ``assemble_context`` without a second query.
+
+        - ``min_score``: additionally require cosine similarity >= this value.
+        - ``neighbor_window``: append that many chunks before/after each hit
+          (same document) in reading order with ``score=None``.
+        """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must not be empty.")
         if not isinstance(course_id, str) or not course_id.strip():
@@ -140,6 +180,16 @@ class CourseRetriever:
             raise ValueError("top_k must be a positive integer.")
         if doc_id is not None and (not isinstance(doc_id, str) or not doc_id.strip()):
             raise ValueError("doc_id must not be empty when provided.")
+        if isinstance(neighbor_window, bool) or not isinstance(neighbor_window, int):
+            raise ValueError("neighbor_window must be a non-negative integer.")
+        if neighbor_window < 0:
+            raise ValueError("neighbor_window must not be negative.")
+        if min_score is not None and (
+            isinstance(min_score, bool)
+            or not isinstance(min_score, (int, float))
+            or not math.isfinite(float(min_score))
+        ):
+            raise ValueError("min_score must be a finite number when provided.")
 
         threshold = (
             self.default_max_distance
@@ -158,7 +208,7 @@ class CourseRetriever:
         )
         documents, metadatas, distances = self._validate_result_rows(raw_results)
 
-        matches: list[SourceReference] = []
+        hits: list[RetrievedChunk] = []
         for index, (document, metadata) in enumerate(zip(documents, metadatas)):
             distance = distances[index] if distances else 0.0
             if isinstance(distance, bool) or not isinstance(distance, (int, float)):
@@ -189,20 +239,48 @@ class CourseRetriever:
                 isinstance(page, bool) or not isinstance(page, int) or page < 1
             ):
                 continue
-            matches.append(
-                SourceReference(
+
+            raw_index = metadata.get("chunk_index")
+            chunk_index = (
+                raw_index
+                if isinstance(raw_index, int) and not isinstance(raw_index, bool) and raw_index >= 0
+                else index
+            )
+            raw_chunk_id = metadata.get("chunk_id")
+            chunk_id = (
+                raw_chunk_id
+                if isinstance(raw_chunk_id, str) and raw_chunk_id.strip()
+                else f"{source_doc_id}:{chunk_index}"
+            )
+            score = 1.0 - distance
+            if min_score is not None and score < float(min_score):
+                continue
+
+            hits.append(
+                RetrievedChunk(
+                    chunk_id=chunk_id,
                     doc_id=source_doc_id,
+                    course_id=course_id.strip(),
                     file_name=file_name,
                     page=page,
-                    snippet=document.strip(),
-                    chunk_id=metadata.get("chunk_id"),
+                    chunk_index=chunk_index,
+                    content=document.strip(),
+                    distance=distance,
+                    score=score,
                 )
             )
 
-        return RetrievalResult(
+        chunks = _expand_neighbors(
+            vector_store=self.vector_store,
+            hits=hits,
+            course_id=course_id.strip(),
+            neighbor_window=neighbor_window,
+        )
+
+        return RetrievalResult.from_chunks(
             course_id=course_id.strip(),
             query=query.strip(),
-            matches=matches,
+            chunks=chunks,
         )
 
 
@@ -269,21 +347,11 @@ def retrieve_context(
     if min_score is not None:
         hits = [hit for hit in hits if hit.score is not None and hit.score >= min_score]
 
-    chunks: list[RetrievedChunk] = list(hits)
-    if neighbor_window > 0:
-        seen = {chunk.chunk_id for chunk in chunks}
-        extras: list[RetrievedChunk] = []
-        for hit in hits:
-            for neighbor in vector_store.get_neighbors(
-                course_id=course_id,
-                doc_id=hit.doc_id,
-                chunk_index=hit.chunk_index,
-                window=neighbor_window,
-            ):
-                if neighbor.chunk_id not in seen:
-                    seen.add(neighbor.chunk_id)
-                    extras.append(neighbor)
-        extras.sort(key=lambda chunk: (chunk.doc_id, chunk.chunk_index))
-        chunks.extend(extras)
+    chunks = _expand_neighbors(
+        vector_store=vector_store,
+        hits=hits,
+        course_id=course_id,
+        neighbor_window=neighbor_window,
+    )
 
     return RetrievalResult.from_chunks(course_id=course_id, query=query, chunks=chunks)
