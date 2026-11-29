@@ -183,3 +183,61 @@ def test_questgen_adapter_error_when_correct_answer_not_in_options():
             course_id="c_01"
         )
     assert "not found in options" in str(exc.value)
+
+
+def _prompt_contract_question():
+    """Shape emitted by ``build_mcq_prompt`` after PROMPT_VERSION mcq-v1.1."""
+    return {
+        "question": "Thủ đô của Việt Nam là thành phố nào?",
+        "options": ["Hà Nội", "Huế", "Đà Nẵng", "Cần Thơ"],
+        "correct_option_id": "A",
+        "explanation": "Hà Nội là thủ đô của Việt Nam.",
+        "distractor_rationales": [
+            {"option_id": "B", "rationale": "Huế từng là kinh đô nhưng không phải thủ đô hiện nay."},
+            {"option_id": "C", "rationale": "Đà Nẵng là thành phố trực thuộc trung ương, không phải thủ đô."},
+            {"option_id": "D", "rationale": "Cần Thơ là thành phố trực thuộc trung ương, không phải thủ đô."},
+        ],
+        "source_ids": [],
+    }
+
+
+def test_adapter_parses_prompt_contract_with_option_ids():
+    """The prompt's `correct_option_id` + `option_id` rationales must round-trip."""
+    target = questgen_to_target_schema(
+        _prompt_contract_question(), "q_prompt", "c_01", shuffle=False
+    )
+    assert target.correct_option_id == "A"
+    assert [item.option_id for item in target.distractor_rationales] == ["B", "C", "D"]
+    assert all(item.rationale for item in target.distractor_rationales)
+
+
+def test_adapter_accepts_legacy_correct_index():
+    """Older prompt revisions used a 0-based `correct_index`; keep them readable."""
+    data = _prompt_contract_question()
+    data.pop("correct_option_id")
+    data.pop("distractor_rationales")
+    data["correct_index"] = 2
+    target = questgen_to_target_schema(data, "q_index", "c_01", shuffle=False)
+    assert target.correct_option_id == "C"
+
+
+def test_adapter_rejects_conflicting_answer_fields():
+    """If two answer-key fields disagree, fail instead of silently picking one."""
+    data = _prompt_contract_question()
+    data["correct_index"] = 1  # says B, while correct_option_id says A
+    with pytest.raises(ValueError, match="Conflicting correct-answer fields"):
+        questgen_to_target_schema(data, "q_conflict", "c_01")
+
+
+def test_adapter_requires_an_answer_key():
+    data = _prompt_contract_question()
+    data.pop("correct_option_id")
+    with pytest.raises(ValueError, match="must include"):
+        questgen_to_target_schema(data, "q_missing", "c_01")
+
+
+def test_adapter_requires_rationales_for_all_wrong_options():
+    data = _prompt_contract_question()
+    data["distractor_rationales"] = data["distractor_rationales"][:2]
+    with pytest.raises(ValueError, match="exactly 3"):
+        questgen_to_target_schema(data, "q_partial", "c_01")

@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 MIN_QUESTION_CHARS = 10
 MIN_EXPLANATION_CHARS = 10
 
+# One prompt asks for at most this many questions (see backend.prompts).
+# Kept in the contract module so request schemas and the prompt agree.
+MAX_QUESTIONS_PER_REQUEST = 10
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -60,6 +64,27 @@ def _normalize_option_id(value: Any) -> Any:
 
 # "A" | "B" | "C" | "D", normalized before validation.
 OptionId = Annotated[Literal["A", "B", "C", "D"], BeforeValidator(_normalize_option_id)]
+
+def _normalize_correct_option_id(value: Any) -> Any:
+    """Normalize and validate the answer key with a domain-specific message.
+
+    Keeping the underlying ``Literal`` preserves the A-D enum in the generated
+    JSON schema; the pre-validator only improves the error text for callers that
+    pass an unknown ID (for example an LLM writing ``"E"``).
+    """
+    normalized = _normalize_option_id(value)
+    if isinstance(normalized, str) and normalized not in OPTION_LABELS:
+        raise ValueError(
+            f"correct_option_id '{normalized}' does not match any option ID {list(OPTION_LABELS)}"
+        )
+    return normalized
+
+
+# Same JSON-schema contract as `OptionId`, but with a clearer error message.
+CorrectOptionId = Annotated[
+    Literal["A", "B", "C", "D"],
+    BeforeValidator(_normalize_correct_option_id),
+]
 
 
 class QuestionStatus(str, Enum):
@@ -88,6 +113,19 @@ class OptionItem(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(
         description="Option display text"
     )
+
+
+class DistractorRationale(BaseModel):
+    """Why a learner might choose a specific wrong option, and why it is wrong.
+
+    Keyed by option ID (not list position) so ``shuffle_options`` can remap it
+    together with ``correct_option_id`` without mixing up rationales.
+    """
+
+    option_id: OptionId = Field(description="ID of the wrong option this rationale explains")
+    rationale: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1)
+    ] = Field(description="Misconception behind this distractor and why it is incorrect")
 
 
 class SourceReference(BaseModel):
@@ -125,10 +163,23 @@ class TargetMCQuestion(BaseModel):
         max_length=4,
         description="Exactly 4 unique options (A, B, C, D)",
     )
-    correct_option_id: OptionId = Field(description="ID of the correct option: 'A', 'B', 'C' or 'D'")
+    correct_option_id: CorrectOptionId = Field(
+        description="ID of the correct option: 'A', 'B', 'C' or 'D'"
+    )
     explanation: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=MIN_EXPLANATION_CHARS)
     ] = Field(description="Clear rationale explaining the correct answer")
+    distractor_rationales: list[DistractorRationale] = Field(
+        default_factory=list,
+        description=(
+            "Optional per-distractor rationales; when present, exactly one for "
+            "each of the three wrong options"
+        ),
+    )
+    evidence_quote: Optional[str] = Field(
+        default=None,
+        description="Verbatim quote from a cited source that supports the answer",
+    )
     source_refs: list[SourceReference] = Field(
         default_factory=list,
         description="Evidence excerpts supporting the question (required once ACCEPTED)",
@@ -163,7 +214,25 @@ class TargetMCQuestion(BaseModel):
                 f"correct_option_id '{self.correct_option_id}' does not match any option ID {option_ids}"
             )
 
-        # 4. A question can only be accepted if it cites real evidence.
+        # 4. Distractor rationales, when present, must cover every wrong option
+        #    exactly once. Keying them by option ID (instead of list position)
+        #    lets `shuffle_options` remap them atomically with the answer key.
+        rationale_ids = [item.option_id for item in self.distractor_rationales]
+        if len(set(rationale_ids)) != len(rationale_ids):
+            raise ValueError("distractor_rationales must not repeat an option ID")
+        if self.correct_option_id in rationale_ids:
+            raise ValueError("distractor_rationales must not target the correct option")
+        if rationale_ids:
+            expected = {
+                option_id for option_id in option_ids if option_id != self.correct_option_id
+            }
+            if set(rationale_ids) != expected:
+                raise ValueError(
+                    "distractor_rationales must cover every wrong option exactly once: "
+                    f"expected {sorted(expected)}, got {sorted(set(rationale_ids))}"
+                )
+
+        # 5. A question can only be accepted if it cites real evidence.
         if self.status == QuestionStatus.ACCEPTED and not any(
             ref.snippet.strip() for ref in self.source_refs
         ):
@@ -236,6 +305,121 @@ def _coerce_label(
     return default
 
 
+def _coerce_option_id(value: Any, field_name: str) -> str:
+    """Normalize an option letter and reject anything outside A-D."""
+    label = str(value).strip().upper()
+    if label not in OPTION_LABELS:
+        raise ValueError(f"{field_name} must be one of {list(OPTION_LABELS)}, got {value!r}")
+    return label
+
+
+def _coerce_option_index(value: Any, field_name: str) -> int:
+    """Accept a JSON integer or digit string in 0-3; reject bools and floats."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer between 0 and 3, got {value!r}")
+    if isinstance(value, int):
+        index = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        index = int(value.strip())
+    else:
+        raise ValueError(f"{field_name} must be an integer between 0 and 3, got {value!r}")
+    if not 0 <= index < len(OPTION_LABELS):
+        raise ValueError(f"{field_name} must be between 0 and 3, got {value!r}")
+    return index
+
+
+def _resolve_correct_index(questgen_data: dict[str, Any], option_texts: list[str]) -> int:
+    """Resolve the answer key from the prompt contract or the legacy QuestGen shape.
+
+    Accepts ``correct_option_id`` (the M3.P prompt), ``correct_index`` (older
+    prompt revisions), and ``correct_answer`` (QuestGen's letter/text form).
+    If more than one is supplied, they must agree; guessing would hide a broken
+    generation contract.
+    """
+    candidates: list[tuple[str, int]] = []
+
+    raw_id = questgen_data.get("correct_option_id")
+    if raw_id is not None and str(raw_id).strip():
+        candidates.append(
+            ("correct_option_id", OPTION_LABELS.index(_coerce_option_id(raw_id, "correct_option_id")))
+        )
+
+    raw_index = questgen_data.get("correct_index")
+    if raw_index is not None:
+        candidates.append(("correct_index", _coerce_option_index(raw_index, "correct_index")))
+
+    raw_answer = questgen_data.get("correct_answer")
+    if raw_answer is not None and str(raw_answer).strip():
+        answer_index = resolve_correct_index(raw_answer, option_texts)
+        if answer_index is None:
+            raise ValueError(
+                f"correct_answer {raw_answer!r} not found in options: {option_texts}"
+            )
+        candidates.append(("correct_answer", answer_index))
+
+    if not candidates:
+        raise ValueError(
+            "QuestGen data must include 'correct_option_id', 'correct_index' or 'correct_answer'"
+        )
+
+    values = {index for _, index in candidates}
+    if len(values) > 1:
+        detail = ", ".join(f"{name}={index}" for name, index in candidates)
+        raise ValueError(f"Conflicting correct-answer fields: {detail}")
+    return candidates[0][1]
+
+
+def _coerce_distractor_rationales(
+    raw_rationales: Any, correct_index: int
+) -> list[DistractorRationale]:
+    """Parse prompt/legacy rationales into ID-keyed objects.
+
+    Prompt output uses ``option_id``; older data may use ``option_index``. When
+    rationales are present they must cover all three wrong options exactly once,
+    otherwise a downstream UI cannot explain every distractor.
+    """
+    if raw_rationales is None:
+        return []
+    if not isinstance(raw_rationales, (list, tuple)):
+        raise ValueError("distractor_rationales must be a list")
+
+    parsed: list[DistractorRationale] = []
+    seen: set[str] = set()
+    for item in raw_rationales:
+        if not isinstance(item, dict):
+            raise ValueError(f"Each distractor rationale must be an object, got {item!r}")
+
+        raw_id = item.get("option_id")
+        raw_index = item.get("option_index")
+        if raw_id is not None and str(raw_id).strip():
+            option_id = _coerce_option_id(raw_id, "distractor option_id")
+        elif raw_index is not None:
+            option_id = OPTION_LABELS[_coerce_option_index(raw_index, "distractor option_index")]
+        else:
+            raise ValueError("Each distractor rationale needs 'option_id' or 'option_index'")
+
+        if option_id == OPTION_LABELS[correct_index]:
+            raise ValueError(f"Distractor rationale cannot target the correct option {option_id}")
+        if option_id in seen:
+            raise ValueError(f"Duplicate distractor rationale for option {option_id}")
+
+        rationale = str(item.get("rationale") or "").strip()
+        if not rationale:
+            raise ValueError(f"Distractor rationale for option {option_id} cannot be empty")
+
+        seen.add(option_id)
+        parsed.append(DistractorRationale(option_id=option_id, rationale=rationale))
+
+    if parsed and len(parsed) != 3:
+        raise ValueError(f"distractor_rationales must have exactly 3 entries, got {len(parsed)}")
+    expected = {OPTION_LABELS[i] for i in range(len(OPTION_LABELS)) if i != correct_index}
+    if parsed and seen != expected:
+        raise ValueError(
+            f"distractor_rationales must cover {sorted(expected)}, got {sorted(seen)}"
+        )
+    return parsed
+
+
 def questgen_to_target_schema(
     questgen_data: dict[str, Any],
     question_id: str,
@@ -252,20 +436,25 @@ def questgen_to_target_schema(
     generator_model: Optional[str] = None,
     prompt_version: Optional[str] = None,
 ) -> TargetMCQuestion:
-    """Transform QuestGen's GeneratedQuestion into a ``TargetMCQuestion``.
+    """Transform QuestGen/LLM output into a ``TargetMCQuestion``.
 
-    - ``correct_answer`` may be a letter ("B"), "B. text", or the option text.
+    - The answer key may be ``correct_option_id`` (M3.P prompt), ``correct_index``
+      (older prompt revisions), or ``correct_answer`` (QuestGen's letter/text
+      form). If several are supplied they must agree.
+    - ``distractor_rationales`` may use ``option_id`` (M3.P prompt) or the legacy
+      ``option_index``; when present they must cover all three wrong options.
     - Option texts that all start with "A. ", "B. " ... are stripped of them.
     - Unknown ``source_ids`` raise when ``strict_sources`` (default); otherwise
       they are logged and skipped.
     - Unknown Bloom/difficulty labels log a warning (raise when ``strict_labels``).
     - Options are shuffled deterministically (seeded by ``question_id``) unless
       an option refers to other options ("Cả A và B", "Tất cả các đáp án trên").
+      Shuffling remaps ``correct_option_id`` and every rationale key together.
     """
     stem = questgen_data.get("stem") or questgen_data.get("question") or ""
     raw_options = questgen_data.get("options") or []
-    correct_answer = questgen_data.get("correct_answer") or ""
     explanation = questgen_data.get("explanation") or ""
+    evidence_quote = str(questgen_data.get("evidence_quote") or "").strip() or None
     source_ids = list(questgen_data.get("source_ids") or [])
 
     mapped_bloom = _coerce_label(
@@ -286,10 +475,11 @@ def questgen_to_target_schema(
         OptionItem(id=OPTION_LABELS[i], text=option_texts[i]) for i in range(4)
     ]
 
-    correct_index = resolve_correct_index(correct_answer, option_texts)
-    if correct_index is None:
-        raise ValueError(f"correct_answer {correct_answer!r} not found in options: {option_texts}")
+    correct_index = _resolve_correct_index(questgen_data, option_texts)
     correct_option_id = OPTION_LABELS[correct_index]
+    distractor_rationales = _coerce_distractor_rationales(
+        questgen_data.get("distractor_rationales"), correct_index
+    )
 
     # Source references.
     source_refs: list[SourceReference] = []
@@ -329,6 +519,8 @@ def questgen_to_target_schema(
         options=formatted_options,
         correct_option_id=correct_option_id,
         explanation=explanation,
+        distractor_rationales=distractor_rationales,
+        evidence_quote=evidence_quote,
         source_refs=source_refs,
         status=mapped_status,
         concept_ids=list(concept_ids or []),
@@ -341,10 +533,14 @@ def questgen_to_target_schema(
 def shuffle_options(
     question: TargetMCQuestion, seed: Optional[Union[int, str]] = None
 ) -> TargetMCQuestion:
-    """Return a copy with options permuted, relabeled A-D, answer remapped.
+    """Return a copy with options permuted, relabeled A-D, keys remapped.
 
     Deterministic: the default seed is ``question.id``. Questions whose options
     reference each other ("Cả A và B đều đúng") are returned unchanged.
+
+    The option-ID mapping is applied to both ``correct_option_id`` and every
+    ``distractor_rationales[].option_id`` in one pass, so a rationale never
+    drifts to a different option after a shuffle.
     """
     if has_positional_option([opt.text for opt in question.options]):
         logger.info("Question %s has position-dependent options; not shuffling.", question.id)
@@ -352,25 +548,56 @@ def shuffle_options(
 
     order = shuffled_order(4, question.id if seed is None else seed)
     new_options: list[OptionItem] = []
-    new_correct: Optional[str] = None
+    id_map: dict[str, str] = {}
     for new_index, old_index in enumerate(order):
         old = question.options[old_index]
         label = OPTION_LABELS[new_index]
+        id_map[old.id] = label
         new_options.append(OptionItem(id=label, text=old.text))
-        if old.id == question.correct_option_id:
-            new_correct = label
-    assert new_correct is not None  # guaranteed by the model validator
-    return question.model_copy(update={"options": new_options, "correct_option_id": new_correct})
+
+    new_correct = id_map[question.correct_option_id]
+    new_rationales = [
+        DistractorRationale(option_id=id_map[item.option_id], rationale=item.rationale)
+        for item in question.distractor_rationales
+    ]
+    return question.model_copy(
+        update={
+            "options": new_options,
+            "correct_option_id": new_correct,
+            "distractor_rationales": new_rationales,
+        }
+    )
 
 
 def target_to_questgen(question: TargetMCQuestion) -> dict[str, Any]:
-    """Reverse adapter. Lossy: only chunk ids survive as ``source_ids``."""
-    correct = next(opt for opt in question.options if opt.id == question.correct_option_id)
+    """Reverse adapter. Lossy for source refs; answer key and rationales survive.
+
+    Options are emitted in A-D order because the string-list QuestGen/prompt
+    contract maps option IDs to positions. This keeps ``correct_option_id`` and
+    ``correct_index`` consistent even if the source question stored its options
+    in another order.
+    """
+    ordered_options = sorted(
+        question.options, key=lambda option: OPTION_LABELS.index(option.id)
+    )
+    correct_index = next(
+        index
+        for index, option in enumerate(ordered_options)
+        if option.id == question.correct_option_id
+    )
+    correct = ordered_options[correct_index]
     return {
         "stem": question.question,
-        "options": [opt.text for opt in question.options],
+        "options": [opt.text for opt in ordered_options],
         "correct_answer": correct.text,
+        "correct_option_id": correct.id,
+        "correct_index": correct_index,
+        "distractor_rationales": [
+            {"option_id": item.option_id, "rationale": item.rationale}
+            for item in question.distractor_rationales
+        ],
         "explanation": question.explanation,
+        "evidence_quote": question.evidence_quote or "",
         "source_ids": [ref.chunk_id for ref in question.source_refs if ref.chunk_id],
         "bloom_level": question.bloom_level.value,
         "difficulty": question.difficulty.value,
@@ -477,7 +704,11 @@ class Concept(BaseModel):
 class QuizRequest(BaseModel):
     course_id: str
     learner_id: str
-    num_questions: int = Field(ge=1, le=20)
+    num_questions: int = Field(
+        ge=1,
+        le=MAX_QUESTIONS_PER_REQUEST,
+        description="One prompt generates at most this many questions; batch larger requests.",
+    )
     concept_ids: Optional[list[str]] = Field(
         default=None, description="None = let the system choose from the learner's weakest concepts"
     )
@@ -488,12 +719,60 @@ class AttemptRecord(BaseModel):
     learner_id: str
     question_id: str
     concept_ids: list[str] = Field(default_factory=list)
-    selected_option_id: OptionId
+    selected_option_id: Optional[OptionId] = Field(
+        default=None,
+        description="Chosen option; None when the learner explicitly answers 'don't know'",
+    )
     is_correct: bool
     difficulty: DifficultyLevel
     bloom_level: BloomLevel
     time_spent_seconds: Optional[float] = Field(default=None, ge=0)
+    # --- measurement signals (all optional; useful for mastery/IRT later) ---
+    confidence: Optional[float] = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="Self-reported confidence, 0..1, collected before or after answering",
+    )
+    dont_know: bool = Field(
+        default=False,
+        description="Learner explicitly skipped instead of guessing",
+    )
+    thinking: Optional[str] = Field(
+        default=None,
+        max_length=4000,
+        description="Optional self-explanation / reasoning trace",
+    )
+    served_at: Optional[datetime] = Field(
+        default=None,
+        description="When the question was served; answered_at records submission time",
+    )
+    first_attempt: bool = Field(
+        default=True,
+        description="False when this is a retry of the same question",
+    )
+    hint_rung: int = Field(
+        default=0,
+        ge=0,
+        description="Number of hints revealed before answering (0 = no hint)",
+    )
+    miss_class: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Optional error taxonomy label assigned by the quality gate or reviewer",
+    )
     answered_at: datetime = Field(default_factory=_utcnow)
+
+    @model_validator(mode="after")
+    def validate_attempt_consistency(self):
+        if self.dont_know:
+            if self.selected_option_id is not None:
+                raise ValueError("selected_option_id must be None when dont_know is True")
+            if self.is_correct:
+                raise ValueError("is_correct must be False when dont_know is True")
+        elif self.selected_option_id is None:
+            raise ValueError("selected_option_id is required unless dont_know is True")
+        return self
 
 
 class ConceptMastery(BaseModel):
