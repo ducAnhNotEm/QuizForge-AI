@@ -1,0 +1,220 @@
+"""Tests for the deterministic M3.Q quality gate."""
+
+import json
+
+import pytest
+
+from backend.exam_context import ContextSource, sources_to_lookup
+from backend.quality_gate import QualityGateError, validate_generated_questions
+from backend.schemas import BloomLevel
+
+SOURCE = ContextSource(
+    source_id="S1",
+    chunk_id="chunk-1",
+    doc_id="doc-1",
+    file_name="lesson.txt",
+    page=1,
+    chunk_index=0,
+    location="Trang 1",
+    content="Tìm kiếm nhị phân yêu cầu mảng đã được sắp xếp trước khi tìm.",
+)
+
+
+def valid_question(**overrides):
+    data = {
+        "question": "Tìm kiếm nhị phân yêu cầu điều kiện gì ở mảng đầu vào?",
+        "options": [
+            "Mảng đã được sắp xếp",
+            "Mảng có kích thước lũy thừa của 2",
+            "Mảng không chứa phần tử trùng lặp",
+            "Mảng liên kết động qua con trỏ",
+        ],
+        "correct_option_id": "A",
+        "explanation": "Tìm kiếm nhị phân chỉ đúng khi mảng đã được sắp xếp.",
+        "distractor_rationales": [
+            {"option_id": "B", "rationale": "Kích thước không bắt buộc là lũy thừa của 2."},
+            {"option_id": "C", "rationale": "Phần tử trùng lặp không phá vỡ điều kiện tìm kiếm."},
+            {"option_id": "D", "rationale": "Mảng liên kết không hỗ trợ truy cập ngẫu nhiên."},
+        ],
+        "source_ids": ["S1"],
+        "evidence_quote": "mảng đã được sắp xếp",
+    }
+    data.update(overrides)
+    return data
+
+
+def payload(*questions, refusal=""):
+    return json.dumps(
+        {"questions": list(questions), "refusal_reason": refusal}, ensure_ascii=False
+    )
+
+
+def validate(raw, **kwargs):
+    return validate_generated_questions(
+        raw,
+        course_id="course-1",
+        source_refs=[SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        prompt_version="mcq-v1.1",
+        generator_model="fake-model",
+        **kwargs,
+    )
+
+
+def test_accepts_a_grounded_question():
+    result = validate(payload(valid_question()))
+
+    assert result.accepted_count == 1 and result.rejected_count == 0
+    question = result.questions[0]
+    assert question.course_id == "course-1"
+    assert question.bloom_level is BloomLevel.UNDERSTAND
+    assert question.difficulty.value == "medium"
+    assert question.prompt_version == "mcq-v1.1"
+    assert question.generator_model == "fake-model"
+    assert question.status.value == "draft"
+    assert question.source_refs[0].chunk_id == "chunk-1"
+    assert question.source_refs[0].page == 1
+    assert question.evidence_quote == "mảng đã được sắp xếp"
+    option_ids = {option.id for option in question.options}
+    assert {
+        item.option_id for item in question.distractor_rationales
+    } == option_ids - {question.correct_option_id}
+    assert question.id.startswith("q_")
+
+
+def test_question_id_is_deterministic():
+    first = validate(payload(valid_question()))
+    second = validate(payload(valid_question()))
+    assert first.questions[0].id == second.questions[0].id
+
+
+def test_parses_fenced_and_prose_wrapped_json():
+    raw = "Here is the result:\n```json\n" + payload(valid_question()) + "\n```\nDone."
+    result = validate(raw)
+    assert result.accepted_count == 1
+
+
+def test_invalid_json_raises_quality_gate_error():
+    with pytest.raises(QualityGateError, match="JSON"):
+        validate("{not valid")
+
+
+def test_missing_questions_field_raises_quality_gate_error():
+    with pytest.raises(QualityGateError, match="questions"):
+        validate('{"refusal_reason": ""}')
+
+
+def test_evidence_quote_must_come_from_cited_source():
+    result = validate(payload(valid_question(evidence_quote="Nội dung bịa đặt.")))
+    assert result.accepted_count == 0
+    assert "not found" in result.rejected[0].reason
+
+
+def test_evidence_quote_has_a_length_limit():
+    result = validate(payload(valid_question(evidence_quote="x" * 301)))
+    assert result.accepted_count == 0
+    assert "exceeds" in result.rejected[0].reason
+
+
+def test_unknown_source_id_is_rejected():
+    result = validate(payload(valid_question(source_ids=["S9"])))
+    assert result.accepted_count == 0
+    assert "unknown source_ids" in result.rejected[0].reason
+
+
+def test_source_ids_must_be_a_list():
+    result = validate(payload(valid_question(source_ids="S1")))
+    assert result.accepted_count == 0
+    assert "non-empty list" in result.rejected[0].reason
+
+
+def test_duplicate_source_ids_are_collapsed():
+    result = validate(payload(valid_question(source_ids=["S1", "S1"])))
+    assert result.accepted_count == 1
+    assert len(result.questions[0].source_refs) == 1
+
+
+def test_duplicate_stems_are_rejected():
+    result = validate(payload(valid_question(), valid_question()))
+    assert result.accepted_count == 1 and result.rejected_count == 1
+    assert "duplicate" in result.rejected[0].reason
+
+
+def test_existing_stems_are_rejected():
+    result = validate(
+        payload(valid_question()),
+        existing_stems=[valid_question()["question"]],
+    )
+    assert result.accepted_count == 0
+    assert "duplicate" in result.rejected[0].reason
+
+
+def test_requires_rationales_by_default_but_can_be_relaxed():
+    question = valid_question()
+    question.pop("distractor_rationales")
+
+    strict = validate(payload(question))
+    assert strict.accepted_count == 0
+    assert "distractor_rationales" in strict.rejected[0].reason
+
+    relaxed = validate(payload(question), require_rationales=False)
+    assert relaxed.accepted_count == 1
+
+
+def test_positional_options_are_rejected():
+    question = valid_question(
+        options=[
+            "Mảng đã được sắp xếp",
+            "Mảng có kích thước lũy thừa của 2",
+            "Mảng không chứa phần tử trùng lặp",
+            "Cả A và B đều đúng",
+        ]
+    )
+    result = validate(payload(question))
+    assert result.accepted_count == 0
+    assert "position-dependent" in result.rejected[0].reason
+
+
+def test_partial_batch_keeps_valid_questions():
+    invalid = valid_question(
+        question="Câu hỏi thứ hai đủ dài?",
+        evidence_quote="Nội dung bịa đặt.",
+    )
+    result = validate(payload(valid_question(), invalid))
+    assert result.accepted_count == 1 and result.rejected_count == 1
+    assert result.raw_question_count == 2
+
+
+def test_refusal_reason_is_passed_through():
+    result = validate(payload(refusal="Không đủ ngữ cảnh."))
+    assert result.questions == ()
+    assert result.refusal_reason == "Không đủ ngữ cảnh."
+    assert result.raw_question_count == 0
+
+
+def test_non_object_question_is_rejected():
+    result = validate(json.dumps({"questions": ["not an object"], "refusal_reason": ""}))
+    assert result.accepted_count == 0
+    assert result.rejected[0].reason == "question must be a JSON object"
+
+
+def test_adapter_errors_are_reported_per_question():
+    question = valid_question(
+        options=[
+            "Mảng đã được sắp xếp",
+            "Mảng đã được sắp xếp",
+            "Mảng không chứa phần tử trùng lặp",
+            "Mảng liên kết động qua con trỏ",
+        ]
+    )
+    result = validate(payload(question))
+    assert result.accepted_count == 0
+    assert "unique" in result.rejected[0].reason
+
+
+def test_sources_to_lookup_builds_adapter_table():
+    lookup = sources_to_lookup([SOURCE])
+    assert lookup["S1"]["chunk_id"] == "chunk-1"
+    assert lookup["S1"]["page"] == 1
+    assert lookup["S1"]["snippet"].startswith("Tìm kiếm")
