@@ -70,9 +70,9 @@ def test_get_chunks_by_ids_is_still_course_scoped(store):
 
 
 def test_model_mismatch_is_rejected(tmp_path):
-    ChromaVectorStore(embedding_model=MODEL, path=tmp_path, collection_name="x")
+    ChromaVectorStore(embedding_model=MODEL, path=tmp_path, collection_name="test_col")
     with pytest.raises(ValueError, match="embedding model"):
-        ChromaVectorStore(embedding_model="other:model", path=tmp_path, collection_name="x")
+        ChromaVectorStore(embedding_model="other:model", path=tmp_path, collection_name="test_col")
 
 
 def test_get_vector_store_is_cached(tmp_path):
