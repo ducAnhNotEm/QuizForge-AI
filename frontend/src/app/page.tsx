@@ -140,16 +140,29 @@ export default function HomePage() {
   };
 
   const handleUploadFile = async (file: File) => {
-    if (!selectedCourseId) return;
+    let courseId = selectedCourseId;
     setUploading(true);
     setUploadError(null);
     setUploadSuccess(null);
     try {
-      const record = await api.uploadDocument(selectedCourseId, file);
+      if (!courseId) {
+        const baseName =
+          file.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ").trim() ||
+          "Học phần mới";
+        const created = await api.createCourse(
+          baseName,
+          `Tự động tạo từ tài liệu ${file.name}`
+        );
+        setCourses((prev) => [...prev, created]);
+        setSelectedCourseId(created.id);
+        courseId = created.id;
+      }
+      const record = await api.uploadDocument(courseId, file);
       setDocuments((prev) => [...prev, record]);
       setUploadSuccess(
         `Đã lập chỉ mục "${record.file_name}" (${record.page_count} trang, ${record.chunk_count} đoạn trích).`
       );
+      void refreshCourseData(courseId);
     } catch (err) {
       setUploadError(
         err instanceof QuizForgeApiError
@@ -371,6 +384,8 @@ export default function HomePage() {
             onStartPractice={(mode) =>
               handleStartPractice(questions, mode, false)
             }
+            onReviewQuestion={handleReviewQuestion}
+            reviewingId={reviewingId}
           />
         )}
 

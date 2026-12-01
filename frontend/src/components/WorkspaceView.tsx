@@ -4,11 +4,15 @@ import React, { useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpenCheck,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CloudUpload,
   Database,
   FileText,
   FolderPlus,
+  HelpCircle,
   Layers,
   Loader2,
   Play,
@@ -18,6 +22,7 @@ import {
   Tag,
   Timer,
   Trash2,
+  XCircle,
   Zap,
 } from "lucide-react";
 import {
@@ -63,6 +68,8 @@ interface WorkspaceViewProps {
   generationError: QuizForgeApiError | null;
   onGoToBank: () => void;
   onStartPractice: (mode: PracticeMode) => void;
+  onReviewQuestion?: (questionId: string, status: "accepted" | "rejected") => Promise<void>;
+  reviewingId?: string | null;
 }
 
 const BLOOM_ORDER: BloomLevel[] = [
@@ -101,6 +108,8 @@ export function WorkspaceView({
   generationError,
   onGoToBank,
   onStartPractice,
+  onReviewQuestion,
+  reviewingId,
 }: WorkspaceViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -114,6 +123,10 @@ export function WorkspaceView({
   const [language, setLanguage] = useState<"vi" | "en">("vi");
   const [practiceMode, setPracticeMode] = useState<PracticeMode>("adaptive");
   const [newTopicInput, setNewTopicInput] = useState("");
+
+  // Live interactive preview states for generated questions
+  const [userAnswers, setUserAnswers] = useState<Record<string, string>>({});
+  const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
 
   const handleFilePick = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -146,27 +159,98 @@ export function WorkspaceView({
 
   if (!course) {
     return (
-      <div className="mx-auto max-w-2xl rounded-2xl bg-surface-container-lowest p-8 text-center shadow-sm">
-        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary-fixed text-primary">
-          <FolderPlus className="h-7 w-7" />
-        </div>
-        <h1 className="font-headline text-2xl font-bold text-on-surface">
-          Chào mừng đến với QuizForge-AI
-        </h1>
-        <p className="mt-2 text-sm text-on-surface-variant">
-          Backend lưu trữ dữ liệu theo từng <strong>Học phần (Course)</strong>.
-          Hãy tạo một học phần đầu tiên để tải tài liệu PDF/DOCX/TXT, tìm kiếm
-          RAG và sinh câu hỏi trắc nghiệm bằng Gemini.
-        </p>
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-          <button
-            type="button"
-            onClick={onOpenCreateCourse}
-            className="inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-on-primary shadow-md hover:bg-primary-container transition-all cursor-pointer"
+      <div className="mx-auto max-w-2xl space-y-6">
+        <div className="rounded-2xl bg-surface-container-lowest p-8 text-center shadow-sm">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-primary-fixed text-primary">
+            <CloudUpload className="h-7 w-7" />
+          </div>
+          <h1 className="font-headline text-2xl font-bold text-on-surface">
+            Bắt đầu với QuizForge-AI
+          </h1>
+          <p className="mt-2 text-sm text-on-surface-variant">
+            Tải lên tài liệu PDF, DOCX hoặc TXT. Hệ thống sẽ tự động tạo học phần,
+            lập chỉ mục vector ngữ cảnh (RAG) và sẵn sàng sinh đề trắc nghiệm chuẩn hóa.
+          </p>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx,.txt"
+            className="hidden"
+            onChange={(e) => handleFilePick(e.target.files)}
+          />
+
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={async (e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              await handleFilePick(e.dataTransfer.files);
+            }}
+            className={`mt-6 flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-all ${
+              isDragging
+                ? "border-primary bg-primary-fixed/40 scale-[1.01]"
+                : "border-primary/40 bg-gradient-to-br from-surface-container-low to-surface-container-lowest hover:border-primary hover:bg-surface-container"
+            }`}
           >
-            <Plus className="h-4 w-4" />
-            <span>Tạo học phần mới</span>
-          </button>
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-primary text-on-primary shadow-md">
+              {uploading ? (
+                <Loader2 className="h-6 w-6 animate-spin" />
+              ) : (
+                <CloudUpload className="h-6 w-6" />
+              )}
+            </div>
+            <p className="text-base font-bold text-on-surface">
+              {uploading ? "Đang xử lý & lập chỉ mục tài liệu..." : "Kéo thả tài liệu vào đây hoặc click để chọn"}
+            </p>
+            <p className="mt-1 text-xs text-on-surface-variant">
+              Hỗ trợ tệp bài giảng slide PDF, giáo trình DOCX, TXT (tối đa {MAX_UPLOAD_MB}MB)
+            </p>
+            <button
+              type="button"
+              disabled={uploading}
+              className="mt-4 inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-2.5 text-xs font-bold text-on-primary shadow-sm hover:opacity-95 disabled:opacity-50 transition-all cursor-pointer"
+            >
+              <CloudUpload className="h-4 w-4" />
+              <span>{uploading ? "Đang tải lên..." : "Chọn file từ máy tính"}</span>
+            </button>
+          </div>
+
+          <div className="mt-4 flex items-center justify-center gap-2 text-xs text-outline">
+            <span>Hoặc</span>
+            <button
+              type="button"
+              onClick={onOpenCreateCourse}
+              className="font-semibold text-primary hover:underline cursor-pointer"
+            >
+              Tạo học phần trống thủ công
+            </button>
+          </div>
+
+          {uploadError && (
+            <div className="mt-4 flex items-start gap-2.5 rounded-xl bg-error-container p-3.5 text-left text-xs text-on-error-container">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-error" />
+              <div>
+                <p className="font-bold">
+                  [{uploadError.code}] {uploadError.message}
+                </p>
+                <p className="mt-0.5">{uploadError.hint}</p>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -294,9 +378,41 @@ export function WorkspaceView({
             </div>
 
             {uploadSuccess && (
-              <div className="mt-3 flex items-start gap-2 rounded-xl bg-secondary-container/45 p-3 text-xs text-on-secondary-container">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-secondary" />
-                <span className="font-medium">{uploadSuccess}</span>
+              <div className="mt-3 rounded-xl border border-secondary/20 bg-secondary-container/45 p-4 text-xs text-on-secondary-container space-y-2.5">
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-secondary" />
+                  <div className="flex-1">
+                    <p className="font-bold text-sm text-on-secondary-container">
+                      Đã nạp tri thức tài liệu thành công!
+                    </p>
+                    <p className="mt-0.5 text-on-surface-variant">{uploadSuccess}</p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-secondary/15">
+                  <button
+                    type="button"
+                    disabled={generating}
+                    onClick={() => {
+                      void onGenerate({
+                        count: 3,
+                        bloom_level: "understand",
+                        difficulty: "medium",
+                        language: "vi",
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-1.5 text-xs font-bold text-on-primary shadow-xs hover:opacity-95 disabled:opacity-50 transition-all cursor-pointer"
+                  >
+                    {generating ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    <span>Sinh ngay 3 câu hỏi trắc nghiệm từ tài liệu</span>
+                  </button>
+                  <span className="text-[11px] text-outline">
+                    (Hoặc tùy chỉnh thang Bloom & độ khó ở khung bên phải)
+                  </span>
+                </div>
               </div>
             )}
 
@@ -843,6 +959,312 @@ export function WorkspaceView({
           </div>
         </aside>
       </div>
+
+      {/* C. LIVE GENERATED QUESTIONS & INTERACTIVE PREVIEW SECTION */}
+      <section className="rounded-2xl bg-surface-container-lowest p-5 sm:p-6 shadow-sm space-y-5 border border-outline-variant/30">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-outline-variant/20 pb-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-5 w-5 text-primary" />
+              <h2 className="text-lg font-bold text-on-surface">
+                Đề trắc nghiệm sinh từ tài liệu ({questions.length} câu)
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-on-surface-variant">
+              Các câu hỏi được Gemini 3.5 Flash-Lite tạo ra, kèm trích dẫn trang tài liệu gốc và phân tích bẫy sai cho từng phương án.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {questions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onStartPractice(practiceMode)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-on-primary shadow-xs hover:opacity-95 transition-all cursor-pointer"
+              >
+                <Play className="h-3.5 w-3.5" />
+                <span>Bắt đầu thi thử ({questions.length} câu)</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onGoToBank}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-surface-container-high px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary-fixed transition-colors cursor-pointer"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>Xem toàn bộ kho ({questions.length})</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Live Loading Stepper Widget when Generating */}
+        {generating && (
+          <div className="rounded-2xl border border-primary/20 bg-primary-fixed/20 p-5 space-y-3 animate-pulse">
+            <div className="flex items-center gap-3">
+              <Loader2 className="h-6 w-6 animate-spin text-primary" />
+              <div>
+                <p className="font-bold text-sm text-primary">
+                  Hệ thống đang xử lý và sinh câu hỏi trắc nghiệm...
+                </p>
+                <p className="text-xs text-on-surface-variant">
+                  Áp dụng mô hình Gemini 3.5 Flash-Lite kết hợp kiểm định chất lượng Quality Gate
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 text-xs">
+              <div className="flex items-center gap-2 rounded-xl bg-surface-container-lowest/80 p-2.5">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>1. Đọc & trích xuất văn bản</span>
+              </div>
+              <div className="flex items-center gap-2 rounded-xl bg-surface-container-lowest/80 p-2.5 text-primary font-semibold">
+                <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                <span>2. RAG tìm đoạn trích phù hợp</span>
+              </div>
+              <div className="flex items-center gap-2 rounded-xl bg-surface-container-lowest/80 p-2.5 text-outline">
+                <Zap className="h-4 w-4 shrink-0" />
+                <span>3. Quality Gate lọc & sinh JSON</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Empty State when no questions generated yet */}
+        {!generating && questions.length === 0 && (
+          <div className="rounded-2xl border border-dashed border-outline-variant/60 bg-surface-container-low/40 p-8 text-center space-y-3">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-surface-container-high text-outline">
+              <HelpCircle className="h-6 w-6" />
+            </div>
+            <div>
+              <p className="font-bold text-sm text-on-surface">
+                Chưa có câu hỏi nào trong học phần này
+              </p>
+              <p className="mt-1 text-xs text-on-surface-variant max-w-md mx-auto">
+                {documents.length === 0
+                  ? "Hãy tải lên file bài giảng slide PDF hoặc tài liệu Word ở khung trên để bắt đầu sinh câu hỏi."
+                  : "Bấm nút \"Sinh câu hỏi trắc nghiệm\" ở khung bên phải để tạo bộ câu hỏi đầu tiên."}
+              </p>
+            </div>
+            {documents.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  void onGenerate({
+                    count: 3,
+                    bloom_level: "understand",
+                    difficulty: "medium",
+                    language: "vi",
+                  });
+                }}
+                className="inline-flex items-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-on-primary shadow-xs hover:opacity-95 transition-all cursor-pointer"
+              >
+                <Sparkles className="h-4 w-4" />
+                <span>Sinh ngay 3 câu hỏi mẫu từ tài liệu</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Question Cards List */}
+        {questions.length > 0 && (
+          <div className="space-y-4">
+            {questions.map((q, idx) => {
+              const selectedOptionId = userAnswers[q.id];
+              const isAnswered = Boolean(selectedOptionId);
+              const isCorrect = selectedOptionId === q.correct_option_id;
+              const isExpandedCitation = Boolean(expandedEvidence[q.id]);
+              const chosenRationale = q.distractor_rationales?.find(
+                (dr) => dr.option_id === selectedOptionId
+              );
+
+              return (
+                <div
+                  key={q.id}
+                  className="rounded-2xl border border-outline-variant/30 bg-surface-container-low/40 p-4 sm:p-5 space-y-4 transition-all hover:border-outline-variant/60"
+                >
+                  {/* Question Header Badges */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-primary">Câu {idx + 1}</span>
+                      <span className="rounded-full bg-primary-fixed text-primary px-2.5 py-0.5 text-[11px] font-bold">
+                        {BLOOM_META[q.bloom_level]?.shortLabel || q.bloom_level}
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                          DIFFICULTY_META[q.difficulty]?.badgeClass || "text-outline"
+                        }`}
+                      >
+                        Độ khó: {DIFFICULTY_META[q.difficulty]?.label || q.difficulty}
+                      </span>
+                      {q.status === "accepted" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 text-emerald-800 px-2 py-0.5 text-[11px] font-bold">
+                          <Check className="h-3 w-3" /> Đã duyệt
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-amber-100 text-amber-800 px-2 py-0.5 text-[11px] font-bold">
+                          Bản nháp (Draft)
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Review action */}
+                    {onReviewQuestion && q.status === "draft" && (
+                      <button
+                        type="button"
+                        disabled={reviewingId === q.id}
+                        onClick={() => void onReviewQuestion(q.id, "accepted")}
+                        className="inline-flex items-center gap-1 rounded-lg bg-surface-container-high px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {reviewingId === q.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Check className="h-3 w-3" />
+                        )}
+                        <span>Duyệt câu này</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Question Stem */}
+                  <p className="text-sm sm:text-base font-bold text-on-surface leading-relaxed">
+                    {q.question}
+                  </p>
+
+                  {/* Options List (Interactive) */}
+                  <div className="space-y-2">
+                    {q.options.map((opt) => {
+                      const isChosen = selectedOptionId === opt.id;
+                      const isTargetCorrect = opt.id === q.correct_option_id;
+
+                      let buttonStyle = "border-outline-variant/40 bg-surface-container-lowest text-on-surface hover:bg-surface-container";
+                      if (isAnswered) {
+                        if (isTargetCorrect) {
+                          buttonStyle = "border-emerald-500 bg-emerald-50/80 text-emerald-950 font-semibold shadow-xs ring-1 ring-emerald-500";
+                        } else if (isChosen && !isCorrect) {
+                          buttonStyle = "border-rose-400 bg-rose-50/80 text-rose-950 font-semibold shadow-xs ring-1 ring-rose-400";
+                        } else {
+                          buttonStyle = "opacity-60 border-outline-variant/20 bg-surface-container-lowest/60 text-on-surface-variant";
+                        }
+                      }
+
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setUserAnswers((prev) => ({ ...prev, [q.id]: opt.id }));
+                          }}
+                          className={`flex w-full cursor-pointer items-start gap-3 rounded-xl border p-3 text-left text-xs sm:text-sm transition-all ${buttonStyle}`}
+                        >
+                          <span
+                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-xs font-bold ${
+                              isAnswered && isTargetCorrect
+                                ? "bg-emerald-600 text-white"
+                                : isAnswered && isChosen && !isCorrect
+                                ? "bg-rose-600 text-white"
+                                : "bg-surface-container text-on-surface"
+                            }`}
+                          >
+                            {opt.id}
+                          </span>
+                          <span className="flex-1 pt-0.5 leading-relaxed">{opt.text}</span>
+                          {isAnswered && isTargetCorrect && (
+                            <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
+                          )}
+                          {isAnswered && isChosen && !isCorrect && (
+                            <XCircle className="h-5 w-5 text-rose-600 shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Immediate Pedagogical Explanation & Distractor Rationale */}
+                  {isAnswered && (
+                    <div
+                      className={`rounded-xl p-3.5 text-xs sm:text-sm space-y-2 border ${
+                        isCorrect
+                          ? "bg-emerald-50/70 border-emerald-200 text-emerald-950"
+                          : "bg-rose-50/70 border-rose-200 text-rose-950"
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 font-bold">
+                        {isCorrect ? (
+                          <>
+                            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                            <span>Chính xác! Đáp án đúng là {q.correct_option_id}.</span>
+                          </>
+                        ) : (
+                          <>
+                            <XCircle className="h-4 w-4 text-rose-600" />
+                            <span>Chưa chính xác. Đáp án đúng là {q.correct_option_id}.</span>
+                          </>
+                        )}
+                      </div>
+
+                      <p className="leading-relaxed text-on-surface">
+                        <strong className="text-primary">Giải thích:</strong> {q.explanation}
+                      </p>
+
+                      {!isCorrect && chosenRationale && (
+                        <div className="mt-2 rounded-lg bg-surface-container-lowest/90 p-2.5 border border-rose-200/60 text-xs text-on-surface">
+                          <strong className="text-rose-700">
+                            💡 Phân tích vì sao bạn chọn nhầm phương án {selectedOptionId}:
+                          </strong>
+                          <p className="mt-0.5 text-on-surface-variant leading-relaxed">
+                            {chosenRationale.rationale}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Evidence Citation Accordion */}
+                  <div className="border-t border-outline-variant/20 pt-2.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedEvidence((prev) => ({
+                          ...prev,
+                          [q.id]: !isExpandedCitation,
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline cursor-pointer"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>
+                        {isExpandedCitation
+                          ? "Thu gọn trích dẫn nguồn"
+                          : "Xem trích dẫn tài liệu gốc (Evidence Quote)"}
+                      </span>
+                      {isExpandedCitation ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+
+                    {isExpandedCitation && (
+                      <div className="mt-2 rounded-xl bg-surface-container-low p-3.5 text-xs text-on-surface-variant space-y-1.5 border border-outline-variant/20">
+                        <div className="flex flex-wrap items-center justify-between gap-1 font-bold text-primary">
+                          <span>Trích dẫn chứng minh:</span>
+                          {q.source_refs.length > 0 && (
+                            <span className="text-[11px] font-normal text-outline">
+                              {q.source_refs.map((r) => r.doc_id).join(", ")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="italic leading-relaxed text-on-surface bg-surface-container-lowest p-2.5 rounded-lg border-l-4 border-primary">
+                          &ldquo;{q.evidence_quote || "Tài liệu gốc ghi nhận thông tin hỗ trợ câu hỏi này."}&rdquo;
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }
