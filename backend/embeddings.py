@@ -194,6 +194,83 @@ class OllamaEmbeddingProvider:
         return vectors
 
 
+@dataclass(frozen=True)
+class GeminiEmbeddingProvider:
+    """Embedding provider using Google Gemini's embedding API."""
+
+    model: str = "gemini-embedding-001"
+    api_key: Optional[str] = None
+    base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    batch_size: int = 50
+    timeout_seconds: float = 60.0
+
+    @property
+    def model_name(self) -> str:
+        return self.model
+
+    @property
+    def resolved_query_prefix(self) -> str:
+        return ""
+
+    @property
+    def resolved_document_prefix(self) -> str:
+        return ""
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        key = self.api_key or os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise EmbeddingError("GEMINI_API_KEY is required for Gemini embedding")
+
+        url = f"{self.base_url.rstrip('/')}/models/{self.model}:batchEmbedContents?key={key}"
+        vectors: list[list[float]] = []
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            for i in range(0, len(texts), self.batch_size):
+                batch = texts[i : i + self.batch_size]
+                body = {
+                    "requests": [
+                        {
+                            "model": f"models/{self.model}",
+                            "content": {"parts": [{"text": t}]},
+                        }
+                        for t in batch
+                    ]
+                }
+                try:
+                    resp = client.post(url, json=body)
+                    resp.raise_for_status()
+                    data = resp.json()
+                except Exception as exc:
+                    raise EmbeddingError(f"Gemini embedding failed: {exc}") from exc
+
+                raw = data.get("embeddings") or []
+                for item in raw:
+                    vectors.append(item.get("values", []))
+        return _validated_vectors(vectors, len(texts))
+
+    def embed_query(self, text: str) -> list[float]:
+        if not text.strip():
+            raise ValueError("Query text must not be empty.")
+        key = self.api_key or os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise EmbeddingError("GEMINI_API_KEY is required for Gemini embedding")
+        url = f"{self.base_url.rstrip('/')}/models/{self.model}:embedContent?key={key}"
+        body = {"content": {"parts": [{"text": text}]}}
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            try:
+                resp = client.post(url, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                raise EmbeddingError(f"Gemini query embedding failed: {exc}") from exc
+
+            vec = data.get("embedding", {}).get("values")
+            if not vec:
+                raise EmbeddingError("Gemini returned empty embedding for query.")
+            return vec
+
+
 def _env_number(name: str, default: str, cast: type) -> Any:
     raw = os.getenv(name, default).strip()
     try:
@@ -208,11 +285,18 @@ def _env_optional_text(name: str) -> str | None:
 
 
 def create_embedding_provider() -> EmbeddingProvider:
-    """Build the configured provider; Ollama is the initial MVP adapter."""
+    """Build the configured provider (gemini or ollama)."""
     provider_name = os.getenv("QUIZFORGE_EMBEDDING_PROVIDER", "ollama").strip().lower()
+    if provider_name == "gemini":
+        return GeminiEmbeddingProvider(
+            model=os.getenv("QUIZFORGE_EMBEDDING_MODEL", "gemini-embedding-001").strip(),
+            api_key=os.getenv("GEMINI_API_KEY"),
+            batch_size=_env_number("QUIZFORGE_EMBEDDING_BATCH_SIZE", "50", int),
+            timeout_seconds=_env_number("QUIZFORGE_EMBEDDING_TIMEOUT_SECONDS", "60", float),
+        )
     if provider_name != "ollama":
         raise ValueError(
-            f"Unsupported embedding provider '{provider_name}'. Currently supported: ollama."
+            f"Unsupported embedding provider '{provider_name}'. Currently supported: gemini, ollama."
         )
 
     return OllamaEmbeddingProvider(
