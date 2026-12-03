@@ -137,6 +137,10 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 | `QUESTION_NOT_FOUND` | 404 | `question_id` không có trong ngân hàng câu hỏi | Quay lại danh sách câu hỏi |
 | `DUPLICATE_QUESTION` | 409 | Câu hỏi trùng ID hoặc trùng stem trong cùng môn | Bỏ qua và sinh batch mới |
 | `SERVICE_UNAVAILABLE` | 503 | Chưa cấu hình embedding provider / ChromaDB | Kiểm tra biến môi trường và khởi động lại backend |
+| `DIAGNOSTIC_NOT_READY` | 422 | Kho câu hỏi của môn có dưới 4 câu dùng được (đã loại `rejected`) | Sinh thêm câu hỏi từ tài liệu rồi thử lại |
+| `DIAGNOSTIC_NOT_FOUND` | 404 | `session_id` không tồn tại trong RAM (backend restart) | Bắt đầu bài kiểm tra mới |
+| `DIAGNOSTIC_COMPLETED` | 409 | Gửi đáp án cho phiên đã có kết quả | Hiển thị kết quả, không gửi lại |
+| `DIAGNOSTIC_QUESTION_MISMATCH` | 409 | `question_id` không phải câu đang được phục vụ | Tải lại phiên bằng `GET /api/diagnostics/{session_id}` |
 
 ---
 
@@ -186,6 +190,10 @@ uvicorn backend.app:app --reload --port 8000
 | `GET` | `/api/courses/{course_id}/questions` | `?status=draft\|accepted\|rejected` | Lọc theo trạng thái duyệt |
 | `GET` | `/api/questions/{question_id}` | — | Một câu hỏi |
 | `PATCH` | `/api/questions/{question_id}/review` | `{"status": "accepted"\|"rejected"}` | Câu `accepted` bắt buộc có `source_refs` |
+| `POST` | `/api/courses/{course_id}/diagnostics` | `{"learner_id": str, "question_count": 8}` | Tạo bài kiểm tra thích ứng, trả câu hỏi đầu tiên (201) |
+| `GET` | `/api/diagnostics/{session_id}` | — | Xem lại phiên đang làm (không phát lại feedback) |
+| `POST` | `/api/diagnostics/{session_id}/answers` | `{"question_id": str, "selected_option_id": "A"\|null}` | Chấm câu hiện tại, trả feedback + câu kế tiếp hoặc kết quả |
+| `GET` | `/api/courses/{course_id}/profile` | `?learner_id=...` | Hồ sơ mastery theo chủ đề và gợi ý hành động |
 
 ### 7.1. Sinh câu hỏi
 
@@ -227,3 +235,189 @@ uvicorn backend.app:app --reload --port 8000
 `CourseCatalog` và `InMemoryQuestionBank` là implementation tham chiếu, chưa
 phải database. `create_app(services=...)` nhận repository thay thế, nên khi nhóm
 chốt SQLite/PostgreSQL chỉ cần viết lớp mới cùng interface thay vì sửa route.
+
+### 7.3. Kiểm tra đầu vào thích ứng và hồ sơ năng lực
+
+Dịch vụ nằm ở `backend/learning.py`. Đây là bài kiểm tra **thích ứng**, không
+phải danh sách câu hỏi dễ → khó cố định:
+
+1. Câu đầu tiên ở mức `medium`.
+2. Mỗi câu trả lời cập nhật một ước lượng năng lực `ability` (0..1) bằng cập
+   nhật logistic một tham số.
+3. Câu kế tiếp ưu tiên chủ đề **ít được hỏi nhất** trong phiên, sau đó chọn độ
+   khó gần `ability` nhất.
+4. Phiên dừng sau `question_count` câu (mặc định 8, tối thiểu 4, tối đa 12)
+   hoặc khi kho hết câu chưa phục vụ.
+
+Chủ đề (`topic`) lấy từ `concept_ids[0]` của câu hỏi nếu có. Câu hỏi chưa có
+`concept_ids` được nhóm theo Bloom level (Nhận biết/Thông hiểu/...), nên hồ sơ
+vẫn có ý nghĩa với pipeline sinh câu hỏi hiện tại.
+
+#### Bắt đầu phiên
+
+```http
+POST /api/courses/{course_id}/diagnostics
+```
+
+```json
+{"learner_id": "learner_a1b2", "question_count": 8}
+```
+
+`learner_id` mặc định là `"local-learner"`; frontend tạo một id ẩn danh lưu
+trong `localStorage`. Nếu kho có dưới 4 câu dùng được, trả 422
+`DIAGNOSTIC_NOT_READY` kèm `details = {"available": n, "required": 4}`.
+
+Response `data` rút gọn:
+
+```json
+{
+  "session_id": "diag_1a2b3c4d5e6f7788",
+  "course_id": "course_...",
+  "learner_id": "learner_a1b2",
+  "status": "in_progress",
+  "question": {
+    "id": "q_...",
+    "course_id": "course_...",
+    "type": "mcq",
+    "difficulty": "medium",
+    "bloom_level": "understand",
+    "question": "Câu hỏi ...",
+    "options": [{"id": "A", "text": "..."}, "..."],
+    "concept_ids": ["concept_binary_search"]
+  },
+  "feedback": null,
+  "progress": {"answered": 0, "total_planned": 8, "min_questions": 4},
+  "result": null
+}
+```
+
+**Quan trọng:** `question` KHÔNG chứa `correct_option_id`, `explanation` hay
+`distractor_rationales`. Đáp án chỉ xuất hiện trong `feedback` sau khi trả lời,
+nếu không bài kiểm tra sẽ mất giá trị đo lường.
+
+#### Trả lời một câu
+
+```http
+POST /api/diagnostics/{session_id}/answers
+```
+
+```json
+{"question_id": "q_...", "selected_option_id": "B"}
+```
+
+- `selected_option_id: null` nghĩa là người học chọn "Tôi không biết"; câu đó
+  tính là sai và `feedback.selected_option_id` là `null`.
+- Chỉ chấp nhận đúng câu đang được phục vụ. Sai `question_id` trả 409
+  `DIAGNOSTIC_QUESTION_MISMATCH`.
+- Phiên đã hoàn thành trả 409 `DIAGNOSTIC_COMPLETED`.
+
+Response có cùng cấu trúc `DiagnosticSession`, thêm `feedback` và (nếu còn câu)
+`question` kế tiếp:
+
+```json
+{
+  "status": "in_progress",
+  "feedback": {
+    "question_id": "q_...",
+    "is_correct": false,
+    "selected_option_id": "B",
+    "correct_option_id": "A",
+    "explanation": "...",
+    "evidence_quote": "...",
+    "difficulty": "medium",
+    "bloom_level": "understand",
+    "topic_id": "concept:binary_search",
+    "topic_name": "Binary search"
+  },
+  "question": {"...": "câu kế tiếp, đã đổi độ khó nếu cần"},
+  "progress": {"answered": 1, "total_planned": 8, "min_questions": 4},
+  "result": null
+}
+```
+
+Khi câu cuối được trả lời, `question = null` và `result` xuất hiện:
+
+```json
+{
+  "status": "completed",
+  "question": null,
+  "feedback": {"...": "feedback của câu cuối"},
+  "progress": {"answered": 8, "total_planned": 8, "min_questions": 4},
+  "result": {
+    "session_id": "diag_...",
+    "course_id": "course_...",
+    "learner_id": "learner_a1b2",
+    "status": "completed",
+    "ability": 0.61,
+    "confidence": 1.0,
+    "answered": 8,
+    "correct": 5,
+    "level": "proficient",
+    "topics": [
+      {
+        "topic_id": "concept:binary_search",
+        "name": "Binary search",
+        "mastery": 0.64,
+        "attempts": 3,
+        "correct": 2,
+        "level": "foundational",
+        "last_practiced_at": "2026-12-04T08:00:00Z"
+      }
+    ],
+    "weakest_topic": {"...": "TopicMastery yếu nhất"},
+    "recommendation": {
+      "action": "practice_topic",
+      "title": "Ôn lại chủ đề Binary search",
+      "reason": "Đúng 2/3 câu ở chủ đề này...",
+      "topic_id": "concept:binary_search",
+      "topic_name": "Binary search",
+      "question_ids": ["q_...", "q_..."]
+    },
+    "completed_at": "2026-12-04T08:00:00Z"
+  }
+}
+```
+
+#### Công thức cập nhật
+
+- `mastery_mới = 0.7 * mastery_cũ + 0.3 * điểm_câu` với `điểm_câu` là 1/0 và
+  mastery khởi tạo 0.5.
+- `ability_mới = clamp(ability + 0.25 * (observed - expected), 0.05, 0.95)`,
+  trong đó `expected = 1 / (1 + exp(-4 * (ability - difficulty_center)))`.
+- `confidence` là điểm phủ, không phải độ tin cậy tâm trắc chuẩn:
+  `0.6 * tiến_độ_phiên + 0.4 * tỷ_lệ_chủ_đề_đã_hỏi`.
+
+Đây là MVP có thể giải thích và kiểm thử; khi có dữ liệu thật có thể thay bằng
+Elo/IRT mà không đổi response contract.
+
+#### Hồ sơ năng lực
+
+```http
+GET /api/courses/{course_id}/profile?learner_id=learner_a1b2
+```
+
+Trả `LearnerProfile`:
+
+```json
+{
+  "course_id": "course_...",
+  "learner_id": "learner_a1b2",
+  "assessed": true,
+  "overall_mastery": 0.67,
+  "level": "proficient",
+  "confidence": 0.72,
+  "sessions": 2,
+  "answered": 12,
+  "topics": [{"...": "TopicMastery"}],
+  "weakest_topic": {"...": "TopicMastery"},
+  "recommendation": {"action": "practice_topic", "...": "..."},
+  "updated_at": "2026-12-04T08:00:00Z"
+}
+```
+
+Khi chưa có phiên nào, `assessed = false`, `level = "unknown"`,
+`overall_mastery = 0.0`, và `recommendation.action = "start_diagnostic"`.
+
+Các `action` có thể có: `start_diagnostic`, `practice_topic`, `review`,
+`advance`. `question_ids` là danh sách câu gợi ý (tối đa 5) để frontend mở
+phiên luyện tập ngay, tránh bắt người học tự chọn lại.
