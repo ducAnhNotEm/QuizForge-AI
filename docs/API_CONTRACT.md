@@ -185,7 +185,7 @@ uvicorn backend.app:app --reload --port 8000
 | `POST` | `/api/courses` | `{"name": str, "description": str}` | Trả 201 kèm `id` |
 | `POST` | `/api/courses/{course_id}/documents` | multipart `file` | Parse → chunk → embed → upsert; chặn trùng SHA-256 trong cùng môn (409) |
 | `GET` | `/api/courses/{course_id}/documents` | — | Danh sách tài liệu đã lập chỉ mục |
-| `GET` | `/api/courses/{course_id}/search` | `?q=...&top_k=5&neighbor_window=0` | Trả `matches` (citation) và `chunks` (đầy đủ) |
+| `GET` | `/api/courses/{course_id}/search` | `?q=...&top_k=5&keyword_weight=0.25&neighbor_window=0` | Trả `matches` (citation) và `chunks` (đầy đủ); `keyword_weight` trộn điểm vector với trùng khớp từ khóa (bỏ trống = mặc định server, `0` = tắt) |
 | `POST` | `/api/courses/{course_id}/questions/generate` | xem bên dưới | Retrieval → prompt → quality gate → lưu `draft` |
 | `GET` | `/api/courses/{course_id}/questions` | `?status=draft\|accepted\|rejected` | Lọc theo trạng thái duyệt |
 | `GET` | `/api/questions/{question_id}` | — | Một câu hỏi |
