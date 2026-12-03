@@ -43,6 +43,29 @@ def _model_key(model: str) -> str:
     return model.strip().lower().split("/")[-1].split(":")[0]
 
 
+def _unique_with_positions(values: Sequence[str]) -> tuple[list[str], list[int]]:
+    """Return unique values in first-seen order plus each input's unique index.
+
+    Course PDFs repeat headings, footers and figure captions across pages, so
+    many chunks are byte-identical before embedding. Sending each distinct
+    text to the provider once (and fanning the vector back out) keeps indexing
+    cost proportional to distinct content, the same idea as Dify's cached
+    embedding layer. The position list keeps the result aligned one-to-one
+    with the caller's input, including duplicates.
+    """
+    index_by_value: dict[str, int] = {}
+    unique: list[str] = []
+    positions: list[int] = []
+    for value in values:
+        position = index_by_value.get(value)
+        if position is None:
+            position = len(unique)
+            index_by_value[value] = position
+            unique.append(value)
+        positions.append(position)
+    return unique, positions
+
+
 def _validated_vectors(raw_vectors: object, expected_count: int) -> list[list[float]]:
     if not isinstance(raw_vectors, list) or len(raw_vectors) != expected_count:
         raise EmbeddingError(
@@ -142,6 +165,19 @@ class OllamaEmbeddingProvider:
         return self._embed([f"{self.resolved_query_prefix}{text}"])[0]
 
     def _embed(self, inputs: Sequence[str]) -> list[list[float]]:
+        """Embed inputs, calling the provider once per distinct text.
+
+        Duplicate chunk text is common in course PDFs (headings, footers,
+        repeated figure captions). Dify's cached embedding layer dedupes text
+        before it reaches the provider; the same idea keeps indexing cost
+        proportional to distinct content here. ``_unique_with_positions``
+        restores one vector per original input, index-for-index.
+        """
+        unique_inputs, positions = _unique_with_positions(list(inputs))
+        unique_vectors = self._embed_unique(unique_inputs)
+        return [unique_vectors[position] for position in positions]
+
+    def _embed_unique(self, inputs: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         base_url = self.base_url.rstrip("/")
         try:
@@ -224,10 +260,13 @@ class GeminiEmbeddingProvider:
             raise EmbeddingError("GEMINI_API_KEY is required for Gemini embedding")
 
         url = f"{self.base_url.rstrip('/')}/models/{self.model}:batchEmbedContents?key={key}"
-        vectors: list[list[float]] = []
+        # Same dedupe as the Ollama provider: repeated chunk text is embedded
+        # once per call, then fanned back out to its original positions.
+        unique_texts, positions = _unique_with_positions(list(texts))
+        unique_vectors: list[list[float]] = []
         with httpx.Client(timeout=self.timeout_seconds) as client:
-            for i in range(0, len(texts), self.batch_size):
-                batch = texts[i : i + self.batch_size]
+            for i in range(0, len(unique_texts), self.batch_size):
+                batch = unique_texts[i : i + self.batch_size]
                 body = {
                     "requests": [
                         {
@@ -246,8 +285,9 @@ class GeminiEmbeddingProvider:
 
                 raw = data.get("embeddings") or []
                 for item in raw:
-                    vectors.append(item.get("values", []))
-        return _validated_vectors(vectors, len(texts))
+                    unique_vectors.append(item.get("values", []))
+        validated = _validated_vectors(unique_vectors, len(unique_texts))
+        return [validated[position] for position in positions]
 
     def embed_query(self, text: str) -> list[float]:
         if not text.strip():

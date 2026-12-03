@@ -444,3 +444,119 @@ def test_model_mismatch_and_empty_query():
             vector_store=ContextStore([]),
         )
 
+
+# ==============================================================================
+# Hybrid weighted rerank (ported from Dify's weight rerank, alignment kept)
+# ==============================================================================
+
+from backend.retrieval import keyword_overlap_score, weighted_rerank
+
+
+def test_keyword_overlap_score_matches_whole_terms_case_insensitively():
+    assert (
+        keyword_overlap_score("Tìm kiếm nhị phân", "Thuật toán TÌM KIẾM nhị phân")
+        == 1.0
+    )
+    assert keyword_overlap_score("tìm kiếm", "sắp xếp nhanh") == 0.0
+    assert keyword_overlap_score("   ", "bất kỳ") == 0.0
+
+
+def test_weighted_rerank_promotes_exact_terms_and_keeps_one_score_per_hit():
+    exact = _rc(1, score=0.60, doc="d1").model_copy(
+        update={"content": "tìm kiếm nhị phân"}
+    )
+    strong_but_unrelated = _rc(2, score=0.80, doc="d2").model_copy(
+        update={"content": "sắp xếp nhanh"}
+    )
+
+    reranked = weighted_rerank(
+        [strong_but_unrelated, exact], query="tìm kiếm nhị phân", keyword_weight=0.5
+    )
+
+    assert [hit.chunk_id for hit in reranked] == ["d1-1", "d2-2"]
+    assert reranked[0].score == pytest.approx(0.8)
+    assert reranked[1].score == pytest.approx(0.4)
+
+
+def test_weighted_rerank_treats_missing_vector_score_as_zero():
+    hit = _rc(3, score=None).model_copy(update={"content": "tìm kiếm"})
+
+    [reranked] = weighted_rerank([hit], query="tìm kiếm", keyword_weight=0.25)
+
+    assert reranked.score == pytest.approx(0.25)
+
+
+def test_weighted_rerank_rejects_invalid_weight():
+    with pytest.raises(ValueError):
+        weighted_rerank([], query="q", keyword_weight=1.5)
+
+
+def test_retrieve_with_keyword_weight_can_beat_a_higher_vector_score():
+    retriever, _, _ = _retriever(
+        _result(
+            (
+                "tìm kiếm nhị phân trên mảng đã sắp xếp",
+                {
+                    "course_id": "course-a",
+                    "doc_id": "doc-1",
+                    "chunk_id": "chunk-1",
+                    "chunk_index": 0,
+                    "file_name": "algorithms.pdf",
+                },
+                0.40,  # vector score 0.60
+            ),
+            (
+                "sắp xếp nhanh chia để trị",
+                {
+                    "course_id": "course-a",
+                    "doc_id": "doc-2",
+                    "chunk_id": "chunk-2",
+                    "chunk_index": 0,
+                    "file_name": "algorithms.pdf",
+                },
+                0.20,  # vector score 0.80
+            ),
+        )
+    )
+
+    result = retriever.retrieve(
+        query="tìm kiếm nhị phân", course_id="course-a", keyword_weight=0.5
+    )
+
+    assert [chunk.chunk_id for chunk in result.chunks] == ["chunk-1", "chunk-2"]
+    assert result.chunks[0].score == pytest.approx(0.8)
+    assert result.chunks[1].score == pytest.approx(0.4)
+
+
+def test_retrieve_rejects_invalid_keyword_weight():
+    retriever, _, _ = _retriever(_result())
+
+    with pytest.raises(ValueError):
+        retriever.retrieve(query="q", course_id="course-a", keyword_weight=2)
+
+
+def test_min_score_zero_is_a_real_threshold_not_unset():
+    class DummyEmbedder:
+        model_name = "m"
+
+        def embed_query(self, text):
+            return [1.0, 0.0]
+
+    keep = retrieve_context(
+        query="q",
+        course_id="c",
+        embedder=DummyEmbedder(),
+        vector_store=ContextStore([_rc(1, 0.0)]),
+        min_score=0.0,
+    )
+    drop = retrieve_context(
+        query="q",
+        course_id="c",
+        embedder=DummyEmbedder(),
+        vector_store=ContextStore([_rc(1, 0.0)]),
+        min_score=0.01,
+    )
+
+    assert len(keep.chunks) == 1
+    assert drop.chunks == []
+

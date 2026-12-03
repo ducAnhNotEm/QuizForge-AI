@@ -92,3 +92,51 @@ def test_bad_env_number_names_the_variable(monkeypatch):
 def test_env_prefix_override(monkeypatch):
     monkeypatch.setenv("QUIZFORGE_EMBEDDING_QUERY_PREFIX", "")
     assert create_embedding_provider().resolved_query_prefix == ""
+
+
+# --------------------------------------------------------------------------- #
+# Duplicate-text dedupe (ported from Dify's cached embedding layer)
+# --------------------------------------------------------------------------- #
+
+
+def length_handler(seen):
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        return httpx.Response(
+            200,
+            json={"embeddings": [[float(len(text)), 0.0] for text in body["input"]]},
+        )
+
+    return handler
+
+
+def test_duplicate_document_texts_are_embedded_once_and_fanned_back_out():
+    seen = []
+    p = provider_with(length_handler(seen), model="bge-m3")
+
+    vectors = p.embed_documents(["aa", "bbbb", "aa"])
+
+    assert [body["input"] for body in seen] == [["aa", "bbbb"]]
+    assert len(vectors) == 3
+    assert vectors[0] == vectors[2] == [2.0, 0.0]
+    assert vectors[1] == [4.0, 0.0]
+
+
+def test_duplicate_texts_do_not_consume_extra_provider_batches():
+    seen = []
+    p = provider_with(length_handler(seen), model="bge-m3", batch_size=2)
+
+    vectors = p.embed_documents(["a", "a", "b", "b", "a"])
+
+    assert [len(body["input"]) for body in seen] == [2]
+    assert len(vectors) == 5
+
+
+def test_unique_with_positions_preserves_alignment():
+    from backend.embeddings import _unique_with_positions
+
+    unique, positions = _unique_with_positions(["a", "b", "a", "c", "b"])
+
+    assert unique == ["a", "b", "c"]
+    assert positions == [0, 1, 0, 2, 1]

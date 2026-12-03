@@ -94,7 +94,11 @@ from backend.question_bank import (
     QuestionNotFoundError,
 )
 from backend.quality_gate import QualityGateError
-from backend.retrieval import CourseRetriever, RetrievalError
+from backend.retrieval import (
+    DEFAULT_KEYWORD_WEIGHT,
+    CourseRetriever,
+    RetrievalError,
+)
 from backend.schemas import (
     BloomLevel,
     DifficultyLevel,
@@ -128,6 +132,9 @@ class AppServices:
     max_upload_bytes: int = MAX_FILE_SIZE_BYTES
     default_top_k: int = DEFAULT_TOP_K
     neighbor_window: int = 1
+    # Blend of lexical overlap into retrieval scores. 0.0 disables it; the
+    # default keeps vector similarity dominant while rewarding exact terms.
+    keyword_weight: Optional[float] = DEFAULT_KEYWORD_WEIGHT
 
 
 class CreateCourseRequest(BaseModel):
@@ -365,6 +372,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
         course_id: str,
         q: str = Query(min_length=1, max_length=500),
         top_k: int = Query(default=DEFAULT_TOP_K, ge=1, le=MAX_TOP_K),
+        keyword_weight: Optional[float] = Query(default=None, ge=0.0, le=1.0),
         neighbor_window: int = Query(default=0, ge=0, le=2),
     ) -> JSONResponse:
         services.courses.get_course(course_id)
@@ -374,6 +382,11 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             query=q,
             course_id=course_id,
             top_k=top_k,
+            keyword_weight=(
+                keyword_weight
+                if keyword_weight is not None
+                else services.keyword_weight
+            ),
             neighbor_window=neighbor_window,
         )
         return _ok(result.model_dump(mode="json"))
@@ -390,6 +403,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             query=query,
             course_id=course_id,
             top_k=services.default_top_k,
+            keyword_weight=services.keyword_weight,
             neighbor_window=services.neighbor_window,
         )
         if not retrieval.chunks:

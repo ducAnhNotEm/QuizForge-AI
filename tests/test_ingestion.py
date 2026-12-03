@@ -57,6 +57,19 @@ def test_chunks_respect_size_and_index_order():
     assert [c.chunk_index for c in chunks] == list(range(len(chunks)))
 
 
+def test_overlap_must_be_smaller_than_chunk_size():
+    # Dify's token splitter used to loop forever when overlap >= window; the
+    # character chunker rejects that configuration up front for the same reason.
+    with pytest.raises(ValueError):
+        chunk_document(
+            make_doc(LONG),
+            doc_id="d",
+            course_id="c",
+            chunk_size_chars=100,
+            overlap_chars=100,
+        )
+
+
 class FakeEmbedder:
     model_name = "fake:model"
 
