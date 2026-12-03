@@ -50,6 +50,7 @@ class FakeRetriever:
                 "course_id": course_id,
                 "top_k": top_k,
                 "neighbor_window": neighbor_window,
+                "keyword_weight": kwargs.get("keyword_weight"),
             }
         )
         return RetrievalResult.from_chunks(
@@ -278,6 +279,20 @@ def test_search_returns_citations_and_chunks():
     assert body["data"]["matches"][0]["chunk_id"] == "chunk-1"
     assert body["data"]["chunks"][0]["content"].startswith("Tìm kiếm")
     assert services.retriever.calls[-1]["query"] == "tìm kiếm nhị phân"
+
+
+def test_search_uses_server_keyword_weight_and_allows_override():
+    client, services = make_client()
+    course_id = create_course(client)
+
+    client.get(f"/api/courses/{course_id}/search", params={"q": "tìm kiếm"})
+    client.get(
+        f"/api/courses/{course_id}/search",
+        params={"q": "tìm kiếm", "keyword_weight": 0},
+    )
+
+    assert services.retriever.calls[0]["keyword_weight"] == pytest.approx(0.25)
+    assert services.retriever.calls[1]["keyword_weight"] == 0.0
 
 
 # --------------------------------------------------------------------------- #
