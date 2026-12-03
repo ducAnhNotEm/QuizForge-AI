@@ -1,0 +1,375 @@
+"""Adaptive diagnostic and learner-profile tests (no network, no Chroma)."""
+
+from fastapi.testclient import TestClient
+
+from backend.app import AppServices, create_app
+from backend.catalog import CourseCatalog
+from backend.question_bank import InMemoryQuestionBank
+from backend.schemas import (
+    BloomLevel,
+    DifficultyLevel,
+    OptionItem,
+    QuestionStatus,
+    TargetMCQuestion,
+)
+
+OPTION_IDS = ["A", "B", "C", "D"]
+
+
+def build_question(
+    course_id,
+    index,
+    *,
+    difficulty="medium",
+    bloom="understand",
+    concept_ids=None,
+    status=QuestionStatus.DRAFT,
+):
+    return TargetMCQuestion(
+        id=f"q{index:02d}",
+        course_id=course_id,
+        difficulty=DifficultyLevel(difficulty),
+        bloom_level=BloomLevel(bloom),
+        question=f"Câu hỏi kiểm tra số {index} về nội dung bài học?",
+        options=[
+            OptionItem(id=option_id, text=f"Phương án {option_id} của câu {index}")
+            for option_id in OPTION_IDS
+        ],
+        correct_option_id="A",
+        explanation=f"Giải thích đáp án đúng cho câu hỏi số {index}.",
+        concept_ids=list(concept_ids or []),
+        status=status,
+    )
+
+
+def setup(specs):
+    """Create a course and seed the question bank with ``specs``.
+
+    Each spec is a dict forwarded to :func:`build_question`.
+    """
+    services = AppServices(
+        courses=CourseCatalog(),
+        questions=InMemoryQuestionBank(),
+    )
+    client = TestClient(create_app(services))
+    course = client.post(
+        "/api/courses", json={"name": "Cấu trúc dữ liệu", "description": "Môn mẫu"}
+    ).json()["data"]
+
+    questions = []
+    for index, spec in enumerate(specs):
+        question = build_question(course["id"], index, **spec)
+        questions.append(services.questions.add(question))
+    return client, services, course["id"], questions
+
+
+def start(client, course_id, **overrides):
+    payload = {"learner_id": "learner-1"}
+    payload.update(overrides)
+    return client.post(f"/api/courses/{course_id}/diagnostics", json=payload)
+
+
+def correct_option_for(services, question_id):
+    return services.questions.get(question_id).correct_option_id
+
+
+def answer(client, services, session, *, option="correct"):
+    question = session["question"]
+    correct = correct_option_for(services, question["id"])
+    if option == "correct":
+        selected = correct
+    elif option == "wrong":
+        selected = next(
+            option_id for option_id in OPTION_IDS if option_id != correct
+        )
+    else:
+        selected = option
+    return client.post(
+        f"/api/diagnostics/{session['session_id']}/answers",
+        json={"question_id": question["id"], "selected_option_id": selected},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Readiness
+# --------------------------------------------------------------------------- #
+
+
+def test_diagnostic_reports_not_ready_when_bank_is_too_small():
+    client, _, course_id, _ = setup([{"difficulty": "medium"} for _ in range(3)])
+
+    response = start(client, course_id)
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "DIAGNOSTIC_NOT_READY"
+    assert body["error"]["details"] == {"available": 3, "required": 4}
+
+
+def test_rejected_questions_are_not_counted_as_usable():
+    client, _, course_id, _ = setup(
+        [{"difficulty": "medium"} for _ in range(3)]
+        + [{"difficulty": "medium", "status": QuestionStatus.REJECTED}]
+    )
+
+    response = start(client, course_id)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["details"]["available"] == 3
+
+
+def test_unknown_course_returns_404():
+    client, _, _, _ = setup([{"difficulty": "medium"} for _ in range(4)])
+
+    response = client.post(
+        "/api/courses/course_missing/diagnostics", json={"learner_id": "a"}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "COURSE_NOT_FOUND"
+
+
+# --------------------------------------------------------------------------- #
+# Session mechanics
+# --------------------------------------------------------------------------- #
+
+
+def test_first_question_is_medium_and_withholds_the_answer_key():
+    client, _, course_id, _ = setup(
+        [
+            {"difficulty": "easy"},
+            {"difficulty": "easy"},
+            {"difficulty": "medium"},
+            {"difficulty": "medium"},
+            {"difficulty": "hard"},
+            {"difficulty": "hard"},
+        ]
+    )
+
+    response = start(client, course_id, question_count=6)
+    body = response.json()
+
+    assert response.status_code == 201
+    session = body["data"]
+    assert session["status"] == "in_progress"
+    assert session["question"]["difficulty"] == "medium"
+    assert session["progress"] == {
+        "answered": 0,
+        "total_planned": 6,
+        "min_questions": 4,
+    }
+    assert "correct_option_id" not in session["question"]
+    assert "explanation" not in session["question"]
+    assert session["result"] is None
+
+
+def test_a_wrong_answer_moves_the_next_question_to_easy():
+    client, services, course_id, _ = setup(
+        [
+            {"difficulty": "medium"},
+            {"difficulty": "medium"},
+            {"difficulty": "easy"},
+            {"difficulty": "hard"},
+        ]
+    )
+
+    session = start(client, course_id).json()["data"]
+    assert session["question"]["difficulty"] == "medium"
+
+    response = answer(client, services, session, option="wrong")
+    body = response.json()["data"]
+
+    assert response.status_code == 200
+    assert body["status"] == "in_progress"
+    assert body["feedback"]["is_correct"] is False
+    assert body["feedback"]["correct_option_id"] == "A"
+    assert body["question"]["difficulty"] == "easy"
+    assert body["progress"]["answered"] == 1
+
+
+def test_correct_answer_reveals_explanation_and_updates_mastery():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium", "concept_ids": ["binary_search"]} for _ in range(4)]
+    )
+
+    session = start(client, course_id).json()["data"]
+    response = answer(client, services, session)
+    body = response.json()["data"]
+
+    assert body["feedback"]["is_correct"] is True
+    assert body["feedback"]["explanation"]
+    assert body["feedback"]["topic_id"] == "concept:binary_search"
+    assert body["feedback"]["topic_name"] == "Binary search"
+
+    profile = client.get(
+        f"/api/courses/{course_id}/profile", params={"learner_id": "learner-1"}
+    ).json()["data"]
+    assert profile["assessed"] is True
+    assert profile["answered"] == 1
+    assert profile["topics"][0]["attempts"] == 1
+    assert profile["topics"][0]["mastery"] == 0.65
+
+
+def test_skipping_a_question_counts_as_wrong_and_is_recorded():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium"} for _ in range(4)]
+    )
+
+    session = start(client, course_id).json()["data"]
+    response = answer(client, services, session, option=None)
+    feedback = response.json()["data"]["feedback"]
+
+    assert feedback["is_correct"] is False
+    assert feedback["selected_option_id"] is None
+    assert feedback["correct_option_id"] == "A"
+
+
+def test_answering_a_question_that_is_not_served_returns_conflict():
+    client, _, course_id, questions = setup(
+        [{"difficulty": "medium"} for _ in range(4)]
+    )
+    session = start(client, course_id).json()["data"]
+    other_id = next(
+        question.id
+        for question in questions
+        if question.id != session["question"]["id"]
+    )
+
+    response = client.post(
+        f"/api/diagnostics/{session['session_id']}/answers",
+        json={"question_id": other_id, "selected_option_id": "A"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "DIAGNOSTIC_QUESTION_MISMATCH"
+
+
+def test_answering_finished_session_returns_conflict():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium"} for _ in range(4)]
+    )
+
+    session = start(client, course_id).json()["data"]
+    while session["status"] == "in_progress":
+        session = answer(client, services, session).json()["data"]
+    finished_question = session["progress"]["answered"]
+
+    response = client.post(
+        f"/api/diagnostics/{session['session_id']}/answers",
+        json={"question_id": "q00", "selected_option_id": "A"},
+    )
+
+    assert finished_question == 4
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "DIAGNOSTIC_COMPLETED"
+
+
+def test_get_session_resumes_without_replaying_feedback():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium"} for _ in range(4)]
+    )
+    session = start(client, course_id).json()["data"]
+    answered = answer(client, services, session).json()["data"]
+
+    response = client.get(f"/api/diagnostics/{answered['session_id']}")
+    body = response.json()["data"]
+
+    assert response.status_code == 200
+    assert body["feedback"] is None
+    assert body["question"]["id"] == answered["question"]["id"]
+    assert body["progress"]["answered"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Completion and profile
+# --------------------------------------------------------------------------- #
+
+
+def test_all_correct_answers_produce_an_advanced_recommendation():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium", "concept_ids": ["sorting"]} for _ in range(6)]
+    )
+
+    session = start(client, course_id, question_count=6).json()["data"]
+    while session["status"] == "in_progress":
+        session = answer(client, services, session).json()["data"]
+
+    result = session["result"]
+    assert session["question"] is None
+    assert result["status"] == "completed"
+    assert result["answered"] == 6
+    assert result["correct"] == 6
+    assert result["confidence"] == 1.0
+    assert result["level"] == "advanced"
+    assert result["weakest_topic"]["topic_id"] == "concept:sorting"
+    assert result["recommendation"]["action"] == "advance"
+    assert len(result["recommendation"]["question_ids"]) == 5
+
+
+def test_all_wrong_answers_recommend_practising_the_weak_topic():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium", "concept_ids": ["sorting"]} for _ in range(6)]
+    )
+
+    session = start(client, course_id, question_count=6).json()["data"]
+    topic_id = None
+    while session["status"] == "in_progress":
+        response = answer(client, services, session, option="wrong").json()["data"]
+        session = response
+        topic_id = response["feedback"]["topic_id"]
+
+    result = session["result"]
+    assert result["correct"] == 0
+    assert result["level"] == "needs_support"
+    recommendation = result["recommendation"]
+    assert recommendation["action"] == "practice_topic"
+    assert recommendation["topic_id"] == topic_id
+    assert recommendation["question_ids"]
+
+    profile = client.get(
+        f"/api/courses/{course_id}/profile", params={"learner_id": "learner-1"}
+    ).json()["data"]
+    assert profile["sessions"] == 1
+    assert profile["answered"] == 6
+    assert profile["weakest_topic"]["topic_id"] == topic_id
+
+
+def test_profile_is_scoped_by_learner_and_starts_unassessed():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium"} for _ in range(4)]
+    )
+
+    empty = client.get(
+        f"/api/courses/{course_id}/profile", params={"learner_id": "new-learner"}
+    ).json()["data"]
+    assert empty["assessed"] is False
+    assert empty["level"] == "unknown"
+    assert empty["recommendation"]["action"] == "start_diagnostic"
+
+    session = start(client, course_id, learner_id="learner-2").json()["data"]
+    while session["status"] == "in_progress":
+        session = answer(client, services, session).json()["data"]
+
+    trained = client.get(
+        f"/api/courses/{course_id}/profile", params={"learner_id": "learner-2"}
+    ).json()["data"]
+    other = client.get(
+        f"/api/courses/{course_id}/profile", params={"learner_id": "new-learner"}
+    ).json()["data"]
+
+    assert trained["assessed"] is True
+    assert trained["answered"] == 4
+    assert other["assessed"] is False
+
+
+def test_profile_without_questions_lists_no_topics():
+    client, _, course_id, _ = setup([])
+
+    response = client.get(
+        f"/api/courses/{course_id}/profile", params={"learner_id": "learner-1"}
+    )
+    body = response.json()["data"]
+
+    assert response.status_code == 200
+    assert body["assessed"] is False
+    assert body["topics"] == []

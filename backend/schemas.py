@@ -781,3 +781,129 @@ class ConceptMastery(BaseModel):
     mastery: float = Field(ge=0, le=1)
     attempts: int = Field(ge=0)
     updated_at: datetime = Field(default_factory=_utcnow)
+
+
+# --------------------------------------------------------------------------- #
+# Adaptive diagnostic (entry test) and learner profile
+# --------------------------------------------------------------------------- #
+
+
+class LearnerLevel(str, Enum):
+    """Coarse ability band shown to the learner.
+
+    ``UNKNOWN`` means "chưa đủ dữ liệu"; the other bands are ordered from
+    needs support to advanced so the frontend can render them consistently.
+    """
+
+    UNKNOWN = "unknown"
+    NEEDS_SUPPORT = "needs_support"
+    FOUNDATIONAL = "foundational"
+    PROFICIENT = "proficient"
+    ADVANCED = "advanced"
+
+
+class RecommendationAction(str, Enum):
+    START_DIAGNOSTIC = "start_diagnostic"
+    PRACTICE_TOPIC = "practice_topic"
+    REVIEW = "review"
+    ADVANCE = "advance"
+
+
+class DiagnosticQuestion(BaseModel):
+    """Question served during a diagnostic, with the answer key withheld.
+
+    The learner must not see ``correct_option_id``/``explanation`` until after
+    answering, otherwise the diagnostic measures nothing. The full
+    ``TargetMCQuestion`` is only revealed through ``DiagnosticFeedback``.
+    """
+
+    id: str
+    course_id: str
+    type: Literal["mcq"] = "mcq"
+    difficulty: DifficultyLevel
+    bloom_level: BloomLevel
+    question: str
+    options: list[OptionItem] = Field(min_length=4, max_length=4)
+    concept_ids: list[str] = Field(default_factory=list)
+
+
+class DiagnosticProgress(BaseModel):
+    answered: int = Field(ge=0)
+    total_planned: int = Field(ge=1)
+    min_questions: int = Field(ge=1)
+
+
+class DiagnosticFeedback(BaseModel):
+    """Post-answer revelation: correctness, answer key and explanation."""
+
+    question_id: str
+    is_correct: bool
+    selected_option_id: Optional[OptionId] = None
+    correct_option_id: CorrectOptionId
+    explanation: str
+    evidence_quote: Optional[str] = None
+    difficulty: DifficultyLevel
+    bloom_level: BloomLevel
+    topic_id: str
+    topic_name: str
+
+
+class TopicMastery(BaseModel):
+    topic_id: str
+    name: str
+    mastery: float = Field(ge=0, le=1)
+    attempts: int = Field(ge=0)
+    correct: int = Field(ge=0)
+    level: LearnerLevel
+    last_practiced_at: Optional[datetime] = None
+
+
+class Recommendation(BaseModel):
+    action: RecommendationAction
+    title: str
+    reason: str
+    topic_id: Optional[str] = None
+    topic_name: Optional[str] = None
+    question_ids: list[str] = Field(default_factory=list)
+
+
+class DiagnosticResult(BaseModel):
+    session_id: str
+    course_id: str
+    learner_id: str
+    status: Literal["completed"] = "completed"
+    ability: float = Field(ge=0, le=1)
+    confidence: float = Field(ge=0, le=1)
+    answered: int = Field(ge=0)
+    correct: int = Field(ge=0)
+    level: LearnerLevel
+    topics: list[TopicMastery] = Field(default_factory=list)
+    weakest_topic: Optional[TopicMastery] = None
+    recommendation: Recommendation
+    completed_at: datetime
+
+
+class DiagnosticSession(BaseModel):
+    session_id: str
+    course_id: str
+    learner_id: str
+    status: Literal["in_progress", "completed"]
+    question: Optional[DiagnosticQuestion] = None
+    feedback: Optional[DiagnosticFeedback] = None
+    progress: DiagnosticProgress
+    result: Optional[DiagnosticResult] = None
+
+
+class LearnerProfile(BaseModel):
+    course_id: str
+    learner_id: str
+    assessed: bool
+    overall_mastery: float = Field(ge=0, le=1)
+    level: LearnerLevel
+    confidence: float = Field(ge=0, le=1)
+    sessions: int = Field(ge=0)
+    answered: int = Field(ge=0)
+    topics: list[TopicMastery] = Field(default_factory=list)
+    weakest_topic: Optional[TopicMastery] = None
+    recommendation: Recommendation
+    updated_at: Optional[datetime] = None

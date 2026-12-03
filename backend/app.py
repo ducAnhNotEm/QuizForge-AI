@@ -67,6 +67,16 @@ from backend.documents import (
 from backend.embeddings import EmbeddingError
 from backend.generation import generate_validated_questions
 from backend.ingestion import index_document as default_index_document
+from backend.learning import (
+    DEFAULT_DIAGNOSTIC_QUESTIONS,
+    MAX_DIAGNOSTIC_QUESTIONS,
+    DiagnosticCompletedError,
+    DiagnosticNotFoundError,
+    DiagnosticNotReadyError,
+    DiagnosticQuestionMismatchError,
+    LearningError,
+    LearningService,
+)
 from backend.llm_client import (
     LLMClient,
     LLMConfigurationError,
@@ -89,6 +99,7 @@ from backend.schemas import (
     BloomLevel,
     DifficultyLevel,
     DocumentChunk,
+    OptionId,
     ParsedDocument,
     QuestionStatus,
     TargetMCQuestion,
@@ -113,6 +124,7 @@ class AppServices:
     index_document: Callable[..., Sequence[DocumentChunk]] = default_index_document
     retriever: Optional[CourseRetriever] = None
     llm_client: Optional[LLMClient] = None
+    learning: LearningService = field(default_factory=LearningService)
     max_upload_bytes: int = MAX_FILE_SIZE_BYTES
     default_top_k: int = DEFAULT_TOP_K
     neighbor_window: int = 1
@@ -139,6 +151,21 @@ class GenerateQuestionsRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     status: Literal["accepted", "rejected"]
+
+
+class StartDiagnosticRequest(BaseModel):
+    learner_id: str = Field(default="local-learner", min_length=1, max_length=100)
+    question_count: int = Field(
+        default=DEFAULT_DIAGNOSTIC_QUESTIONS, ge=4, le=MAX_DIAGNOSTIC_QUESTIONS
+    )
+
+
+class AnswerDiagnosticRequest(BaseModel):
+    question_id: str = Field(min_length=1)
+    selected_option_id: Optional[OptionId] = Field(
+        default=None,
+        description="None means the learner explicitly skipped (tính là sai).",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -441,6 +468,61 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
         question = services.questions.review(question_id, payload.status)
         return _ok(_question_data(question), "Đã cập nhật trạng thái câu hỏi")
 
+    # --------------------------------------------------- adaptive diagnostic
+
+    @app.post("/api/courses/{course_id}/diagnostics", status_code=201)
+    async def start_diagnostic(
+        course_id: str, payload: StartDiagnosticRequest
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        session = services.learning.start_diagnostic(
+            course_id=course_id,
+            learner_id=payload.learner_id,
+            questions=services.questions.list(course_id),
+            question_count=payload.question_count,
+        )
+        return _ok(
+            session.model_dump(mode="json"),
+            "Đã tạo bài kiểm tra đầu vào",
+            status_code=201,
+        )
+
+    @app.get("/api/diagnostics/{session_id}")
+    async def get_diagnostic(session_id: str) -> JSONResponse:
+        session = services.learning.get_session(session_id)
+        return _ok(session.model_dump(mode="json"))
+
+    @app.post("/api/diagnostics/{session_id}/answers")
+    async def answer_diagnostic(
+        session_id: str, payload: AnswerDiagnosticRequest
+    ) -> JSONResponse:
+        session = services.learning.answer(
+            session_id=session_id,
+            question_id=payload.question_id,
+            selected_option_id=payload.selected_option_id,
+        )
+        message = (
+            "Đã hoàn thành bài kiểm tra"
+            if session.status == "completed"
+            else "Đã ghi nhận câu trả lời"
+        )
+        return _ok(session.model_dump(mode="json"), message)
+
+    @app.get("/api/courses/{course_id}/profile")
+    async def get_learner_profile(
+        course_id: str,
+        learner_id: str = Query(
+            default="local-learner", min_length=1, max_length=100
+        ),
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        profile = services.learning.profile(
+            course_id=course_id,
+            learner_id=learner_id,
+            questions=services.questions.list(course_id),
+        )
+        return _ok(profile.model_dump(mode="json"))
+
     return app
 
 
@@ -651,6 +733,39 @@ def _register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(EmbeddingError)
     async def handle_embedding_error(request, exc: EmbeddingError) -> JSONResponse:
         return _error_response(502, "EMBEDDING_ERROR", str(exc))
+
+    @app.exception_handler(DiagnosticNotReadyError)
+    async def handle_diagnostic_not_ready(
+        request, exc: DiagnosticNotReadyError
+    ) -> JSONResponse:
+        return _error_response(
+            422,
+            "DIAGNOSTIC_NOT_READY",
+            str(exc),
+            {"available": exc.available, "required": exc.required},
+        )
+
+    @app.exception_handler(DiagnosticNotFoundError)
+    async def handle_diagnostic_not_found(
+        request, exc: DiagnosticNotFoundError
+    ) -> JSONResponse:
+        return _error_response(404, "DIAGNOSTIC_NOT_FOUND", str(exc))
+
+    @app.exception_handler(DiagnosticCompletedError)
+    async def handle_diagnostic_completed(
+        request, exc: DiagnosticCompletedError
+    ) -> JSONResponse:
+        return _error_response(409, "DIAGNOSTIC_COMPLETED", str(exc))
+
+    @app.exception_handler(DiagnosticQuestionMismatchError)
+    async def handle_diagnostic_mismatch(
+        request, exc: DiagnosticQuestionMismatchError
+    ) -> JSONResponse:
+        return _error_response(409, "DIAGNOSTIC_QUESTION_MISMATCH", str(exc))
+
+    @app.exception_handler(LearningError)
+    async def handle_learning_error(request, exc: LearningError) -> JSONResponse:
+        return _error_response(422, "DIAGNOSTIC_ERROR", str(exc))
 
     @app.exception_handler(ValueError)
     async def handle_value_error(request, exc: ValueError) -> JSONResponse:
