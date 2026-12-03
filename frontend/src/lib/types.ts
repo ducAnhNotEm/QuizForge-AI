@@ -100,6 +100,125 @@ export interface GenerateQuestionsRequest {
   language: "vi" | "en";
 }
 
+// --------------------------------------------------------------------------- //
+// Adaptive diagnostic + learner profile (backend/learning.py)
+// --------------------------------------------------------------------------- //
+
+export type LearnerLevel =
+  | "unknown"
+  | "needs_support"
+  | "foundational"
+  | "proficient"
+  | "advanced";
+
+export type RecommendationAction =
+  | "start_diagnostic"
+  | "practice_topic"
+  | "review"
+  | "advance";
+
+export interface DiagnosticQuestion {
+  id: string;
+  course_id: string;
+  type: "mcq";
+  difficulty: DifficultyLevel;
+  bloom_level: BloomLevel;
+  question: string;
+  options: OptionItem[];
+  concept_ids: string[];
+}
+
+export interface DiagnosticProgress {
+  answered: number;
+  total_planned: number;
+  min_questions: number;
+}
+
+export interface DiagnosticFeedback {
+  question_id: string;
+  is_correct: boolean;
+  selected_option_id: OptionId | null;
+  correct_option_id: OptionId;
+  explanation: string;
+  evidence_quote?: string | null;
+  difficulty: DifficultyLevel;
+  bloom_level: BloomLevel;
+  topic_id: string;
+  topic_name: string;
+}
+
+export interface TopicMastery {
+  topic_id: string;
+  name: string;
+  mastery: number;
+  attempts: number;
+  correct: number;
+  level: LearnerLevel;
+  last_practiced_at?: string | null;
+}
+
+export interface Recommendation {
+  action: RecommendationAction;
+  title: string;
+  reason: string;
+  topic_id?: string | null;
+  topic_name?: string | null;
+  question_ids: string[];
+}
+
+export interface DiagnosticResult {
+  session_id: string;
+  course_id: string;
+  learner_id: string;
+  status: "completed";
+  ability: number;
+  confidence: number;
+  answered: number;
+  correct: number;
+  level: LearnerLevel;
+  topics: TopicMastery[];
+  weakest_topic: TopicMastery | null;
+  recommendation: Recommendation;
+  completed_at: string;
+}
+
+export interface DiagnosticSession {
+  session_id: string;
+  course_id: string;
+  learner_id: string;
+  status: "in_progress" | "completed";
+  question: DiagnosticQuestion | null;
+  feedback?: DiagnosticFeedback | null;
+  progress: DiagnosticProgress;
+  result: DiagnosticResult | null;
+}
+
+export interface LearnerProfile {
+  course_id: string;
+  learner_id: string;
+  assessed: boolean;
+  overall_mastery: number;
+  level: LearnerLevel;
+  confidence: number;
+  sessions: number;
+  answered: number;
+  topics: TopicMastery[];
+  weakest_topic: TopicMastery | null;
+  recommendation: Recommendation;
+  updated_at?: string | null;
+}
+
+export interface StartDiagnosticRequest {
+  learner_id?: string;
+  question_count?: number;
+}
+
+export interface AnswerDiagnosticRequest {
+  question_id: string;
+  selected_option_id: OptionId | null;
+}
+
+
 export interface RejectedCandidate {
   index: number;
   reason: string;
@@ -240,6 +359,42 @@ export const STATUS_META: Record<
   rejected: {
     label: "Đã loại (Rejected)",
     badgeClass: "bg-error-container text-on-error-container",
+  },
+};
+
+export const LEARNER_LEVEL_META: Record<
+  LearnerLevel,
+  { label: string; description: string; badgeClass: string; barClass: string }
+> = {
+  unknown: {
+    label: "Chưa đủ dữ liệu",
+    description: "Chưa làm bài kiểm tra đầu vào cho học phần này",
+    badgeClass: "bg-surface-container-high text-on-surface-variant",
+    barClass: "bg-outline-variant",
+  },
+  needs_support: {
+    label: "Cần củng cố",
+    description: "Nên ôn lại kiến thức nền trước khi làm câu khó",
+    badgeClass: "bg-error-container text-on-error-container",
+    barClass: "bg-error",
+  },
+  foundational: {
+    label: "Cơ bản",
+    description: "Nắm được kiến thức nền, cần luyện thêm để vững hơn",
+    badgeClass: "bg-tertiary-fixed text-on-tertiary-fixed",
+    barClass: "bg-tertiary",
+  },
+  proficient: {
+    label: "Khá",
+    description: "Vận dụng được phần lớn nội dung, sẵn sàng nâng độ khó",
+    badgeClass: "bg-primary-fixed text-primary",
+    barClass: "bg-primary",
+  },
+  advanced: {
+    label: "Thành thạo",
+    description: "Làm chủ nội dung, phù hợp với câu hỏi phân tích và đánh giá",
+    badgeClass: "bg-secondary-container text-on-secondary-container",
+    barClass: "bg-secondary",
   },
 };
 

@@ -14,12 +14,18 @@ import {
   Play,
   Search,
   Sparkles,
+  Target,
   WifiOff,
   X,
 } from "lucide-react";
 import type { Course, HealthData } from "@/lib/types";
 
-export type AppTab = "workspace" | "bank" | "mastery" | "history";
+export type AppTab =
+  | "workspace"
+  | "diagnostic"
+  | "bank"
+  | "mastery"
+  | "history";
 
 interface AppShellProps {
   activeTab: AppTab;
@@ -71,6 +77,11 @@ export function AppShell({
       id: "workspace",
       label: "Không gian học",
       icon: <GraduationCap className="h-[18px] w-[18px]" />,
+    },
+    {
+      id: "diagnostic",
+      label: "Kiểm tra đầu vào",
+      icon: <Target className="h-[18px] w-[18px]" />,
     },
     {
       id: "bank",
