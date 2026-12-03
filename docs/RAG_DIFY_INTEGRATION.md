@@ -122,8 +122,15 @@ retrieve_context(
 )
 ```
 
-## 6. Liên hệ với thư mục `dify/`
+## 6. Liên hệ với Dify
 
 `dify/` chỉ là nguồn tham khảo trong lúc nghiên cứu, **không phải một phần của
-QuizForge-AI** và không nằm trong git. Sau khi các kỹ thuật trên đã được port
-kèm test, có thể xóa thư mục clone mà không ảnh hưởng dự án.
+QuizForge-AI** và chưa từng nằm trong git. Sau khi các kỹ thuật trên được port
+kèm test, clone đã được xóa khỏi máy.
+
+Các sửa RAG gốc trong Dify được lưu lại dưới dạng patch nhỏ để tra cứu:
+
+- `docs/dify-patches/dify-rag-fixes.patch` (base commit `5f64a161`)
+- `docs/dify-patches/RAG_PIPELINE_FIXES_VI.md`
+
+Đây là tư liệu tham khảo, không được import vào runtime.
