@@ -326,8 +326,12 @@ export default function HomePage() {
 
       // The entry test is the first thing a learner should be able to do after
       // uploading. When the bank is still too small, generate a short pool
-      // instead of sending them back to the workspace to figure it out.
-      if (pool.length < 4) {
+      // instead of sending them back to the workspace to figure it out. The
+      // quality gate can reject some drafts, so retry a couple of times before
+      // giving up: a single round is not guaranteed to reach 4 accepted items.
+      let rounds = 0;
+      while (pool.length < 4 && rounds < 3) {
+        rounds += 1;
         const count = Math.min(10, Math.max(4, 6 - pool.length));
         const generated = await api.generateQuestions(selectedCourseId, {
           count,
@@ -342,6 +346,7 @@ export default function HomePage() {
         ]);
         setQuestions(freshQuestions);
         setHealth(freshHealth);
+        if (freshQuestions.length <= pool.length) break;
         pool = freshQuestions;
       }
 
@@ -567,6 +572,7 @@ export default function HomePage() {
             courseId={selectedCourseId}
             courseName={selectedCourse?.name || "Tất cả học phần"}
             attempts={attempts}
+            profile={profile}
             onPracticeWeakest={() =>
               handleStartPractice(questions, "remedial", false)
             }
