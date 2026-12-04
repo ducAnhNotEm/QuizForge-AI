@@ -384,6 +384,38 @@ class ContextStore:
         ]
 
 
+def test_retrieve_fallback_samples_evenly_across_course_chunks():
+    class StoreWithGetChunks:
+        embedding_model = "test-embedding-v1"
+
+        def __init__(self, chunks):
+            self.chunks = chunks
+
+        def get_chunks(self, *, course_id):
+            assert course_id == "c"
+            return list(self.chunks)
+
+    chunks = [_rc(i) for i in range(10)]
+    retriever = CourseRetriever(
+        embedder=FakeEmbedder(), vector_store=StoreWithGetChunks(chunks)
+    )
+
+    result = retriever.retrieve_fallback(course_id="c", top_k=3)
+
+    assert [chunk.chunk_index for chunk in result.chunks] == [0, 3, 6]
+    assert all(chunk.score is None for chunk in result.chunks)
+    assert len(result.matches) == 3
+
+
+def test_retrieve_fallback_returns_empty_when_store_cannot_list_chunks():
+    retriever, _, _ = _retriever(_result())
+
+    result = retriever.retrieve_fallback(course_id="course-a", top_k=5)
+
+    assert result.chunks == []
+    assert result.matches == []
+
+
 def test_min_score_filters_weak_hits():
     class DummyEmbedder:
         model_name = "m"

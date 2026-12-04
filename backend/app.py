@@ -407,6 +407,15 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             neighbor_window=services.neighbor_window,
         )
         if not retrieval.chunks:
+            # The retrieval query is often just the course name, which may not
+            # appear in the material at all. Fall back to evenly sampled course
+            # chunks instead of failing the very first action after upload.
+            retrieval = await run_in_threadpool(
+                retriever.retrieve_fallback,
+                course_id=course_id,
+                top_k=services.default_top_k,
+            )
+        if not retrieval.chunks:
             raise ApiError(
                 422,
                 "NO_CONTEXT",

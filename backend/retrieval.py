@@ -366,6 +366,42 @@ class CourseRetriever:
             chunks=chunks,
         )
 
+    def retrieve_fallback(
+        self, *, course_id: str, top_k: int = DEFAULT_TOP_K
+    ) -> RetrievalResult:
+        """Fetch course chunks without a similarity query.
+
+        Used only for question generation when the similarity query matches
+        nothing -- typically because the course name never appears in the
+        material. Chunks are sampled evenly so several documents/topics are
+        represented; ``score`` stays ``None`` because no vector comparison ran.
+        """
+        if not isinstance(course_id, str) or not course_id.strip():
+            raise ValueError("course_id must not be empty.")
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+            raise ValueError("top_k must be a positive integer.")
+
+        getter = getattr(self.vector_store, "get_chunks", None)
+        chunks = getter(course_id=course_id.strip()) if callable(getter) else []
+        sampled = _sample_evenly(chunks, top_k)
+        return RetrievalResult.from_chunks(
+            course_id=course_id.strip(),
+            query="",
+            chunks=sampled,
+        )
+
+
+def _sample_evenly(
+    chunks: Sequence[RetrievedChunk], limit: int
+) -> list[RetrievedChunk]:
+    """Pick up to ``limit`` chunks spread across the ordered course chunks."""
+    if limit < 1:
+        raise ValueError("limit must be positive.")
+    if len(chunks) <= limit:
+        return list(chunks)
+    step = len(chunks) / limit
+    return [chunks[int(index * step)] for index in range(limit)]
+
 
 def retrieve_course_context(
     *,
