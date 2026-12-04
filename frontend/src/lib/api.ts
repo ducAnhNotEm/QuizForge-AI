@@ -1,12 +1,16 @@
 import type {
+  AnswerDiagnosticRequest,
   ApiEnvelope,
   Course,
+  DiagnosticSession,
   DocumentRecord,
   GenerateQuestionsRequest,
   GenerateQuestionsResponse,
   HealthData,
+  LearnerProfile,
   QuestionStatus,
   RetrievalResult,
+  StartDiagnosticRequest,
   TargetMCQuestion,
 } from "./types.ts";
 
@@ -66,6 +70,14 @@ export function getErrorHint(
     }
     case "DUPLICATE_QUESTION":
       return "Câu hỏi trùng với câu đã có trong học phần.";
+    case "DIAGNOSTIC_NOT_READY":
+      return "Cần ít nhất 4 câu hỏi trong kho để tạo bài kiểm tra đầu vào. Hãy sinh thêm câu hỏi từ tài liệu trước.";
+    case "DIAGNOSTIC_NOT_FOUND":
+      return "Phiên kiểm tra không còn tồn tại (backend MVP lưu phiên trong RAM). Hãy làm lại bài kiểm tra.";
+    case "DIAGNOSTIC_COMPLETED":
+      return "Bài kiểm tra này đã hoàn thành. Hãy bắt đầu một bài kiểm tra mới.";
+    case "DIAGNOSTIC_QUESTION_MISMATCH":
+      return "Câu trả lời không khớp với câu hỏi đang hiển thị. Tải lại phiên kiểm tra rồi thử lại.";
     default:
       return "Vui lòng kiểm tra kết nối backend FastAPI tại cổng 8000.";
   }
@@ -217,6 +229,44 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
         },
         fetchImpl
       ),
+
+    startDiagnostic: (courseId: string, body: StartDiagnosticRequest = {}) =>
+      requestJson<DiagnosticSession>(
+        `/api/courses/${encodeURIComponent(courseId)}/diagnostics`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        fetchImpl
+      ),
+
+    getDiagnostic: (sessionId: string) =>
+      requestJson<DiagnosticSession>(
+        `/api/diagnostics/${encodeURIComponent(sessionId)}`,
+        {},
+        fetchImpl
+      ),
+
+    answerDiagnostic: (sessionId: string, body: AnswerDiagnosticRequest) =>
+      requestJson<DiagnosticSession>(
+        `/api/diagnostics/${encodeURIComponent(sessionId)}/answers`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        fetchImpl
+      ),
+
+    getLearnerProfile: (courseId: string, learnerId = "local-learner") => {
+      const params = new URLSearchParams({ learner_id: learnerId });
+      return requestJson<LearnerProfile>(
+        `/api/courses/${encodeURIComponent(courseId)}/profile?${params.toString()}`,
+        {},
+        fetchImpl
+      );
+    },
   };
 }
 

@@ -14,6 +14,7 @@ Dự án tham khảo kiến trúc từ [QuestGen-AI-Agent](https://github.com/cR
 - 🔌 [Hợp đồng API & JSON Schema (docs/API_CONTRACT.md)](docs/API_CONTRACT.md)
 - 🏛️ [Kiến trúc hệ thống tổng quan (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
 - 🧠 [Pipeline nhúng và lưu vector (docs/INGESTION.md)](docs/INGESTION.md)
+- 🔎 [Kỹ thuật RAG lấy từ Dify (docs/RAG_DIFY_INTEGRATION.md)](docs/RAG_DIFY_INTEGRATION.md)
 - 📝 [Biên bản chốt phạm vi MVP (docs/meeting-notes/decisions.md)](docs/meeting-notes/decisions.md)
 
 ---

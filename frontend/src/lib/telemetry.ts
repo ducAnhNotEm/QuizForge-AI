@@ -7,6 +7,31 @@ import {
 
 const ATTEMPTS_STORAGE_KEY = "quizforge.attempts.v1";
 const CONCEPTS_STORAGE_KEY = "quizforge.concepts.v1";
+const LEARNER_STORAGE_KEY = "quizforge.learner_id.v1";
+
+/**
+ * Stable anonymous learner id for this browser.
+ *
+ * The backend profile is keyed by (course_id, learner_id). Until the project
+ * has real accounts, a local id keeps diagnostics and mastery scoped to the
+ * same person across page reloads without sending personal data anywhere.
+ */
+export function getOrCreateLearnerId(): string {
+  if (typeof window === "undefined") return "local-learner";
+  try {
+    const existing = window.localStorage.getItem(LEARNER_STORAGE_KEY);
+    if (existing && existing.trim()) return existing;
+    const suffix =
+      typeof window.crypto?.randomUUID === "function"
+        ? window.crypto.randomUUID().replace(/-/g, "").slice(0, 16)
+        : Math.random().toString(36).slice(2, 18);
+    const generated = `learner_${suffix}`;
+    window.localStorage.setItem(LEARNER_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return "local-learner";
+  }
+}
 
 export function loadAttempts(): LocalAttemptRecord[] {
   if (typeof window === "undefined") return [];

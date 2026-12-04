@@ -20,6 +20,7 @@ import {
   Search,
   Sparkles,
   Tag,
+  Target,
   Timer,
   Trash2,
   XCircle,
@@ -68,6 +69,7 @@ interface WorkspaceViewProps {
   generationError: QuizForgeApiError | null;
   onGoToBank: () => void;
   onStartPractice: (mode: PracticeMode) => void;
+  onStartDiagnostic: () => void;
   onReviewQuestion?: (questionId: string, status: "accepted" | "rejected") => Promise<void>;
   reviewingId?: string | null;
 }
@@ -108,6 +110,7 @@ export function WorkspaceView({
   generationError,
   onGoToBank,
   onStartPractice,
+  onStartDiagnostic,
   onReviewQuestion,
   reviewingId,
 }: WorkspaceViewProps) {
@@ -293,6 +296,16 @@ export function WorkspaceView({
               <CloudUpload className="h-4 w-4" />
             )}
             <span>{uploading ? "Đang lập chỉ mục..." : "Tải tài liệu lên"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onStartDiagnostic}
+            title="Làm bài kiểm tra thích ứng để xác định năng lực (tự sinh thêm câu hỏi nếu kho còn ít)"
+            className="inline-flex h-10 items-center gap-2 rounded-xl bg-secondary-container px-4 text-sm font-semibold text-on-secondary-container shadow-sm hover:opacity-90 transition-all cursor-pointer"
+          >
+            <Target className="h-4 w-4" />
+            <span>Kiểm tra đầu vào</span>
           </button>
 
           {questions.length > 0 && (

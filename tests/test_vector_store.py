@@ -80,3 +80,16 @@ def test_get_vector_store_is_cached(tmp_path):
     a = get_vector_store(MODEL, path=tmp_path, collection_name="shared")
     assert a is get_vector_store(MODEL, path=tmp_path, collection_name="shared")
     reset_vector_store_cache()
+
+
+def test_mismatched_embedding_count_is_rejected_before_write(store):
+    # Dify's vector factory learned to drop documents without a usable vector;
+    # this store is stricter and refuses the whole write so a chunk can never
+    # be bound to its neighbour's embedding.
+    with pytest.raises(ValueError, match="embeddings"):
+        store.upsert_chunks([chunk(0), chunk(1)], [[1.0, 0.0]])
+
+
+def test_non_finite_embeddings_are_rejected_before_write(store):
+    with pytest.raises(ValueError, match="NaN"):
+        store.upsert_chunks([chunk(0)], [[float("nan"), 0.0]])

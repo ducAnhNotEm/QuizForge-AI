@@ -9,6 +9,7 @@ Python's defensive validation layer.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Protocol, Sequence
 
 from backend.schemas import RetrievalResult, RetrievedChunk
@@ -16,6 +17,72 @@ from backend.schemas import RetrievalResult, RetrievedChunk
 
 DEFAULT_TOP_K = 5
 DEFAULT_MAX_DISTANCE = 0.45
+# Conservative default: keep the dense vector signal dominant, but let exact
+# technical terms break ties and lift hits the embedding model ranked too low.
+DEFAULT_KEYWORD_WEIGHT = 0.25
+
+# ``\w`` is Unicode-aware in Python, so Vietnamese letters survive tokenizing.
+_KEYWORD_TOKEN = re.compile(r"\w+", re.UNICODE)
+
+
+def _keyword_tokens(text: str) -> set[str]:
+    return {token.casefold() for token in _KEYWORD_TOKEN.findall(text)}
+
+
+def keyword_overlap_score(query: str, text: str) -> float:
+    """Fraction of distinct query terms that also occur in ``text``.
+
+    Deliberately simple and explainable: it rewards exact technical terms
+    (for example "nhị phân", "O(log n)") that a dense vector can miss. An
+    empty query scores 0.0 instead of dividing by zero.
+    """
+    query_terms = _keyword_tokens(query)
+    if not query_terms:
+        return 0.0
+    return len(query_terms & _keyword_tokens(text)) / len(query_terms)
+
+
+def _validate_keyword_weight(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("keyword_weight must be a finite number between 0.0 and 1.0.")
+    weight = float(value)
+    if not math.isfinite(weight) or not 0.0 <= weight <= 1.0:
+        raise ValueError("keyword_weight must be between 0.0 and 1.0.")
+    return weight
+
+
+def weighted_rerank(
+    hits: Sequence[RetrievedChunk],
+    *,
+    query: str,
+    keyword_weight: float = DEFAULT_KEYWORD_WEIGHT,
+) -> list[RetrievedChunk]:
+    """Blend vector relevance with lexical overlap, one score per hit.
+
+    Adopted from Dify's weight rerank with its alignment invariant intact:
+
+    * every hit contributes exactly one blended score, even when its vector
+      score is missing (neighbour chunks set ``score=None``);
+    * a missing or non-finite vector score counts as 0.0 instead of producing
+      NaN or shifting the score onto the next hit;
+    * sorting is stable, so equally scored hits keep the vector store order.
+
+    ``distance`` is left untouched because it still describes the original
+    vector distance; only ``score`` becomes the hybrid relevance.
+    """
+    weight = _validate_keyword_weight(keyword_weight)
+    reranked: list[RetrievedChunk] = []
+    for hit in hits:
+        vector_score = 0.0
+        if hit.score is not None:
+            raw_score = float(hit.score)
+            if math.isfinite(raw_score):
+                vector_score = min(1.0, max(0.0, raw_score))
+        lexical_score = keyword_overlap_score(query, hit.content)
+        blended = (1.0 - weight) * vector_score + weight * lexical_score
+        reranked.append(hit.model_copy(update={"score": round(blended, 6)}))
+    reranked.sort(key=lambda hit: hit.score or 0.0, reverse=True)
+    return reranked
 
 
 class RetrievalError(RuntimeError):
@@ -160,6 +227,7 @@ class CourseRetriever:
         max_distance: float | None = None,
         doc_id: str | None = None,
         min_score: float | None = None,
+        keyword_weight: float | None = None,
         neighbor_window: int = 0,
     ) -> RetrievalResult:
         """Return course-scoped citations plus the full retrieved chunks.
@@ -168,7 +236,11 @@ class CourseRetriever:
         carries the same hits as ``RetrievedChunk`` objects so generation can
         pass them straight to ``assemble_context`` without a second query.
 
-        - ``min_score``: additionally require cosine similarity >= this value.
+        - ``min_score``: additionally require the final relevance score (cosine
+          similarity, or the blended score when ``keyword_weight`` is set) to
+          be at least this value. ``0.0`` is a real threshold, not "unset".
+        - ``keyword_weight``: when set, rerank hits by blending the vector
+          score with lexical overlap (0.0 = vector only, 1.0 = keywords only).
         - ``neighbor_window``: append that many chunks before/after each hit
           (same document) in reading order with ``score=None``.
         """
@@ -190,6 +262,8 @@ class CourseRetriever:
             or not math.isfinite(float(min_score))
         ):
             raise ValueError("min_score must be a finite number when provided.")
+        if keyword_weight is not None:
+            keyword_weight = _validate_keyword_weight(keyword_weight)
 
         threshold = (
             self.default_max_distance
@@ -253,8 +327,6 @@ class CourseRetriever:
                 else f"{source_doc_id}:{chunk_index}"
             )
             score = 1.0 - distance
-            if min_score is not None and score < float(min_score):
-                continue
 
             hits.append(
                 RetrievedChunk(
@@ -270,6 +342,17 @@ class CourseRetriever:
                 )
             )
 
+        if keyword_weight is not None and hits:
+            hits = weighted_rerank(
+                hits, query=query.strip(), keyword_weight=keyword_weight
+            )
+        if min_score is not None:
+            hits = [
+                hit
+                for hit in hits
+                if hit.score is not None and hit.score >= float(min_score)
+            ]
+
         chunks = _expand_neighbors(
             vector_store=self.vector_store,
             hits=hits,
@@ -282,6 +365,42 @@ class CourseRetriever:
             query=query.strip(),
             chunks=chunks,
         )
+
+    def retrieve_fallback(
+        self, *, course_id: str, top_k: int = DEFAULT_TOP_K
+    ) -> RetrievalResult:
+        """Fetch course chunks without a similarity query.
+
+        Used only for question generation when the similarity query matches
+        nothing -- typically because the course name never appears in the
+        material. Chunks are sampled evenly so several documents/topics are
+        represented; ``score`` stays ``None`` because no vector comparison ran.
+        """
+        if not isinstance(course_id, str) or not course_id.strip():
+            raise ValueError("course_id must not be empty.")
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+            raise ValueError("top_k must be a positive integer.")
+
+        getter = getattr(self.vector_store, "get_chunks", None)
+        chunks = getter(course_id=course_id.strip()) if callable(getter) else []
+        sampled = _sample_evenly(chunks, top_k)
+        return RetrievalResult.from_chunks(
+            course_id=course_id.strip(),
+            query="",
+            chunks=sampled,
+        )
+
+
+def _sample_evenly(
+    chunks: Sequence[RetrievedChunk], limit: int
+) -> list[RetrievedChunk]:
+    """Pick up to ``limit`` chunks spread across the ordered course chunks."""
+    if limit < 1:
+        raise ValueError("limit must be positive.")
+    if len(chunks) <= limit:
+        return list(chunks)
+    step = len(chunks) / limit
+    return [chunks[int(index * step)] for index in range(limit)]
 
 
 def retrieve_course_context(
@@ -317,11 +436,15 @@ def retrieve_context(
     top_k: int = 6,
     doc_id: str | None = None,
     min_score: float | None = None,
+    keyword_weight: float | None = None,
     neighbor_window: int = 0,
 ) -> RetrievalResult:
     """Retrieve context chunks for ``query`` inside one course.
 
-    - ``min_score``: drop hits whose cosine similarity (1 - distance) is lower.
+    - ``min_score``: drop hits whose final relevance is lower. ``0.0`` is a
+      real threshold, matching Dify's ``is not None`` fix.
+    - ``keyword_weight``: when set, blend the vector score with lexical
+      overlap before applying ``min_score`` and expanding neighbours.
     - ``neighbor_window``: also fetch that many chunks before/after each hit
       (same document). Hits come first in ranking order; neighbours follow in
       reading order with ``score=None``. Useful for higher Bloom levels that
@@ -331,6 +454,8 @@ def retrieve_context(
         raise ValueError("query must not be empty.")
     if neighbor_window < 0:
         raise ValueError("neighbor_window must not be negative.")
+    if keyword_weight is not None:
+        keyword_weight = _validate_keyword_weight(keyword_weight)
     if vector_store.embedding_model != embedder.model_name:
         raise ValueError(
             "The vector store and embedding provider must use the same model: "
@@ -344,6 +469,8 @@ def retrieve_context(
         top_k=top_k,
         doc_id=doc_id,
     )
+    if keyword_weight is not None and hits:
+        hits = weighted_rerank(hits, query=query, keyword_weight=keyword_weight)
     if min_score is not None:
         hits = [hit for hit in hits if hit.score is not None and hit.score >= min_score]
 

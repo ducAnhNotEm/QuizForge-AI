@@ -70,6 +70,137 @@ test("createQuizForgeClient maps backend error envelope and Ollama hint", async 
   );
 });
 
+test("adaptive diagnostic client sends learner id, answers, and reads profile", async () => {
+  const calls: Array<{ url: string; method: string; body: string | null }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({
+      url,
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? init.body : null,
+    });
+    if (url.endsWith("/api/courses/course_1/diagnostics")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            session_id: "diag_1",
+            course_id: "course_1",
+            learner_id: "learner_1",
+            status: "in_progress",
+            question: {
+              id: "q1",
+              course_id: "course_1",
+              type: "mcq",
+              difficulty: "medium",
+              bloom_level: "understand",
+              question: "Câu hỏi mẫu đủ dài?",
+              options: [
+                { id: "A", text: "Một" },
+                { id: "B", text: "Hai" },
+                { id: "C", text: "Ba" },
+                { id: "D", text: "Bốn" },
+              ],
+              concept_ids: [],
+            },
+            feedback: null,
+            progress: { answered: 0, total_planned: 8, min_questions: 4 },
+            result: null,
+          },
+        }),
+        { status: 201 }
+      );
+    }
+    if (url.endsWith("/api/diagnostics/diag_1/answers")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            session_id: "diag_1",
+            course_id: "course_1",
+            learner_id: "learner_1",
+            status: "in_progress",
+            question: null,
+            feedback: {
+              question_id: "q1",
+              is_correct: false,
+              selected_option_id: null,
+              correct_option_id: "A",
+              explanation: "Giải thích đáp án đúng.",
+              difficulty: "medium",
+              bloom_level: "understand",
+              topic_id: "bloom:understand",
+              topic_name: "Thông hiểu",
+            },
+            progress: { answered: 1, total_planned: 8, min_questions: 4 },
+            result: null,
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: {
+          course_id: "course_1",
+          learner_id: "learner_1",
+          assessed: true,
+          overall_mastery: 0.65,
+          level: "proficient",
+          confidence: 0.4,
+          sessions: 1,
+          answered: 1,
+          topics: [],
+          weakest_topic: null,
+          recommendation: {
+            action: "practice_topic",
+            title: "Ôn lại",
+            reason: "Chủ đề yếu",
+            question_ids: ["q1"],
+          },
+          updated_at: null,
+        },
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const client = createQuizForgeClient(mockFetch);
+  const session = await client.startDiagnostic("course_1", {
+    learner_id: "learner_1",
+    question_count: 8,
+  });
+  assert.equal(session.session_id, "diag_1");
+  assert.equal(session.question?.difficulty, "medium");
+  assert.equal(session.question && "correct_option_id" in session.question, false);
+
+  const answered = await client.answerDiagnostic("diag_1", {
+    question_id: "q1",
+    selected_option_id: null,
+  });
+  assert.equal(answered.feedback?.is_correct, false);
+  assert.equal(answered.progress.answered, 1);
+
+  const profile = await client.getLearnerProfile("course_1", "learner_1");
+  assert.equal(profile.level, "proficient");
+
+  assert.equal(calls[0].method, "POST");
+  assert.match(calls[0].body ?? "", /"learner_id":"learner_1"/);
+  assert.equal(calls[1].method, "POST");
+  assert.match(calls[1].body ?? "", /"selected_option_id":null/);
+  assert.match(calls[2].url, /\/api\/courses\/course_1\/profile\?learner_id=learner_1/);
+});
+
+test("diagnostic readiness errors explain the minimum question count", () => {
+  const error = new QuizForgeApiError(
+    422,
+    "DIAGNOSTIC_NOT_READY",
+    "cần ít nhất 4 câu hỏi"
+  );
+  assert.match(error.hint, /4 câu/);
+});
+
 test("computeMasteryOverview aggregates Bloom tiers and weakest topics accurately", () => {
   const attempts: LocalAttemptRecord[] = [
     {

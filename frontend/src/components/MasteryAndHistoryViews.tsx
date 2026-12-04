@@ -15,6 +15,8 @@ import {
 import { computeMasteryOverview } from "@/lib/telemetry";
 import {
   BLOOM_META,
+  LEARNER_LEVEL_META,
+  type LearnerProfile,
   type LocalAttemptRecord,
   type TargetMCQuestion,
 } from "@/lib/types";
@@ -23,6 +25,7 @@ interface MasteryViewProps {
   courseId: string | null;
   courseName: string;
   attempts: LocalAttemptRecord[];
+  profile?: LearnerProfile | null;
   onPracticeWeakest: () => void;
   onClearHistory: () => void;
 }
@@ -31,6 +34,7 @@ export function MasteryView({
   courseId,
   courseName,
   attempts,
+  profile,
   onPracticeWeakest,
   onClearHistory,
 }: MasteryViewProps) {
@@ -42,6 +46,22 @@ export function MasteryView({
     () => computeMasteryOverview(attempts, courseId || undefined),
     [attempts, courseId]
   );
+
+  // The adaptive diagnostic writes real mastery to the backend profile;
+  // practice sessions still live in localStorage. Prefer the backend profile
+  // when it has data so this screen cannot disagree with the test result.
+  const hasProfile = Boolean(profile?.assessed && profile.topics.length > 0);
+  const profileMasteryPct = hasProfile
+    ? Math.round((profile?.overall_mastery ?? 0) * 100)
+    : 0;
+  const visibleProfileTopics = useMemo(() => {
+    const topics = profile?.topics ?? [];
+    if (filterStatus === "all") return topics;
+    if (filterStatus === "needs_review") {
+      return topics.filter((t) => t.mastery < 0.75);
+    }
+    return topics.filter((t) => t.mastery >= 0.75);
+  }, [profile?.topics, filterStatus]);
 
   const visibleTopics = useMemo(() => {
     if (filterStatus === "all") return overview.topics;
@@ -82,18 +102,78 @@ export function MasteryView({
         )}
       </div>
 
-      {/* Honest Backend Compatibility Banner */}
+      {/* Data sources: diagnostic profile (backend) + practice (local) */}
       <div className="flex items-start gap-3 rounded-2xl border border-primary/20 bg-primary-fixed/35 p-4 text-xs text-on-surface">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
         <p className="leading-relaxed">
-          <strong>Trạng thái đồng bộ Backend:</strong> Schema{" "}
-          <code>AttemptRecord</code> và <code>ConceptMastery</code> đã được
-          định nghĩa trong <code>backend/schemas.py</code> nhưng chưa có route
-          Mastery trong <code>backend/app.py</code>. Giao diện giữ lại màn hình
-          này và tính toán trực tiếp từ các phiên luyện tập thật của bạn trên
-          trình duyệt (<code>localStorage</code>).
+          <strong>Nguồn dữ liệu:</strong> mức thành thạo lấy từ bài{" "}
+          <strong>Kiểm tra đầu vào</strong> qua{" "}
+          <code>GET /api/courses/&#123;id&#125;/profile</code>. Các phiên{" "}
+          <strong>Luyện tập</strong> vẫn được tính riêng trên trình duyệt (
+          <code>localStorage</code>) và không ghi đè kết quả kiểm tra.
         </p>
       </div>
+
+      {/* Diagnostic profile summary (backend truth) */}
+      {hasProfile ? (
+        <section className="rounded-2xl border border-secondary/30 bg-surface-container-lowest p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-headline text-lg font-bold text-on-surface">
+                Kết quả kiểm tra đầu vào
+              </h2>
+              <p className="text-xs text-on-surface-variant">
+                {profile?.answered ?? 0} câu · {profile?.sessions ?? 0} phiên ·
+                độ tin cậy {Math.round((profile?.confidence ?? 0) * 100)}%
+              </p>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                LEARNER_LEVEL_META[profile?.level ?? "unknown"].badgeClass
+              }`}
+            >
+              {LEARNER_LEVEL_META[profile?.level ?? "unknown"].label}
+            </span>
+          </div>
+          <div className="space-y-3">
+            {profile?.topics.map((topic) => (
+              <div key={topic.topic_id} className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-on-surface">
+                    {topic.name}
+                  </span>
+                  <span className="text-on-surface-variant">
+                    {Math.round(topic.mastery * 100)}% · {topic.correct}/
+                    {topic.attempts} câu
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-container-high">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      LEARNER_LEVEL_META[topic.level].barClass
+                    }`}
+                    style={{ width: `${Math.round(topic.mastery * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+          {profile?.recommendation && (
+            <div className="rounded-xl bg-primary-fixed/40 p-3 text-xs text-on-surface">
+              <strong>{profile.recommendation.title}</strong>
+              <p className="mt-0.5 text-on-surface-variant">
+                {profile.recommendation.reason}
+              </p>
+            </div>
+          )}
+        </section>
+      ) : (
+        <div className="rounded-xl bg-surface-container-low p-4 text-xs text-on-surface-variant">
+          Chưa có kết quả kiểm tra đầu vào cho học phần này. Mở tab{" "}
+          <strong>Kiểm tra đầu vào</strong> để xác định chủ đề mạnh/yếu trước
+          khi luyện tập.
+        </div>
+      )}
 
       {/* Row 1: 3 KPI Cards */}
       <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -109,16 +189,20 @@ export function MasteryView({
           </div>
           <div className="flex items-baseline gap-2">
             <span className="font-headline text-4xl font-bold text-primary">
-              {overview.overallAccuracyPct}%
+              {hasProfile ? profileMasteryPct : overview.overallAccuracyPct}%
             </span>
             <span className="text-xs font-medium text-secondary">
-              {overview.correctCount}/{overview.totalAttempts} câu đúng
+              {hasProfile
+                ? `${profile?.answered ?? 0} câu kiểm tra đầu vào`
+                : `${overview.correctCount}/${overview.totalAttempts} câu đúng`}
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-surface-container-high">
             <div
               className="h-full rounded-full bg-primary transition-all duration-500"
-              style={{ width: `${overview.overallAccuracyPct}%` }}
+              style={{
+                width: `${hasProfile ? profileMasteryPct : overview.overallAccuracyPct}%`,
+              }}
             />
           </div>
         </div>
@@ -182,7 +266,9 @@ export function MasteryView({
               Chi tiết theo tài liệu / chủ đề
             </h2>
             <p className="text-xs text-on-surface-variant">
-              Tự động tổng hợp sau mỗi câu trả lời trong phiên luyện tập
+              {hasProfile
+                ? "Tổng hợp từ bài kiểm tra đầu vào (backend)"
+                : "Tự động tổng hợp sau mỗi câu trả lời trong phiên luyện tập"}
             </p>
           </div>
           <div className="flex items-center gap-1 rounded-lg bg-surface-container-low p-1 text-xs">
@@ -209,7 +295,63 @@ export function MasteryView({
           </div>
         </div>
 
-        {visibleTopics.length === 0 ? (
+        {hasProfile ? (
+          visibleProfileTopics.length === 0 ? (
+            <div className="rounded-xl bg-surface-container-low p-6 text-center text-xs text-on-surface-variant">
+              Không có chủ đề nào khớp bộ lọc hiện tại.
+            </div>
+          ) : (
+            <div className="divide-y divide-surface-container">
+              {visibleProfileTopics.map((topic) => (
+                <div key={topic.topic_id} className="py-4 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-on-surface">
+                          {topic.name}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                            LEARNER_LEVEL_META[topic.level].badgeClass
+                          }`}
+                        >
+                          {LEARNER_LEVEL_META[topic.level].label}
+                        </span>
+                      </div>
+                      <p className="text-xs text-on-surface-variant">
+                        {topic.correct}/{topic.attempts} câu đúng từ bài kiểm
+                        tra đầu vào
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="font-headline text-lg font-bold text-primary">
+                        {Math.round(topic.mastery * 100)}%
+                      </span>
+                      {topic.mastery < 0.75 && (
+                        <button
+                          type="button"
+                          onClick={onPracticeWeakest}
+                          className="inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-primary hover:bg-primary-container cursor-pointer"
+                        >
+                          <Play className="h-3 w-3" />
+                          <span>Luyện ngay</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-surface-container-high">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        LEARNER_LEVEL_META[topic.level].barClass
+                      }`}
+                      style={{ width: `${Math.round(topic.mastery * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        ) : visibleTopics.length === 0 ? (
           <div className="rounded-xl bg-surface-container-low p-6 text-center text-xs text-on-surface-variant">
             Chưa có dữ liệu luyện tập nào. Hãy vào mục{" "}
             <strong>Không gian học</strong> hoặc <strong>Kho câu hỏi</strong>{" "}

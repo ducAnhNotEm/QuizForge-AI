@@ -39,9 +39,11 @@ class FakeLLM:
 
 
 class FakeRetriever:
-    def __init__(self, chunks):
+    def __init__(self, chunks, fallback_chunks=None):
         self.chunks = chunks
+        self.fallback_chunks = chunks if fallback_chunks is None else fallback_chunks
         self.calls = []
+        self.fallback_calls = []
 
     def retrieve(self, *, query, course_id, top_k=5, neighbor_window=0, **kwargs):
         self.calls.append(
@@ -50,10 +52,17 @@ class FakeRetriever:
                 "course_id": course_id,
                 "top_k": top_k,
                 "neighbor_window": neighbor_window,
+                "keyword_weight": kwargs.get("keyword_weight"),
             }
         )
         return RetrievalResult.from_chunks(
             course_id=course_id, query=query, chunks=list(self.chunks)
+        )
+
+    def retrieve_fallback(self, *, course_id, top_k=5):
+        self.fallback_calls.append({"course_id": course_id, "top_k": top_k})
+        return RetrievalResult.from_chunks(
+            course_id=course_id, query="", chunks=list(self.fallback_chunks)
         )
 
 
@@ -126,13 +135,16 @@ def fake_index_document(document, *, doc_id, course_id, **kwargs):
     ]
 
 
-def make_client(*, llm_content=None, chunks=None, max_upload_bytes=1024):
+def make_client(*, llm_content=None, chunks=None, fallback_chunks=None, max_upload_bytes=1024):
     services = AppServices(
         courses=CourseCatalog(),
         questions=InMemoryQuestionBank(),
         parse_document=fake_parse_document,
         index_document=fake_index_document,
-        retriever=FakeRetriever(chunks if chunks is not None else [make_chunk()]),
+        retriever=FakeRetriever(
+            chunks if chunks is not None else [make_chunk()],
+            fallback_chunks=fallback_chunks,
+        ),
         llm_client=FakeLLM(llm_content or llm_output(question_payload())),
         max_upload_bytes=max_upload_bytes,
     )
@@ -280,6 +292,20 @@ def test_search_returns_citations_and_chunks():
     assert services.retriever.calls[-1]["query"] == "tìm kiếm nhị phân"
 
 
+def test_search_uses_server_keyword_weight_and_allows_override():
+    client, services = make_client()
+    course_id = create_course(client)
+
+    client.get(f"/api/courses/{course_id}/search", params={"q": "tìm kiếm"})
+    client.get(
+        f"/api/courses/{course_id}/search",
+        params={"q": "tìm kiếm", "keyword_weight": 0},
+    )
+
+    assert services.retriever.calls[0]["keyword_weight"] == pytest.approx(0.25)
+    assert services.retriever.calls[1]["keyword_weight"] == 0.0
+
+
 # --------------------------------------------------------------------------- #
 # Generation
 # --------------------------------------------------------------------------- #
@@ -328,6 +354,23 @@ def test_generate_without_context_returns_422():
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "NO_CONTEXT"
+
+
+def test_generate_falls_back_to_course_chunks_when_query_misses():
+    # The default query is the course name; it often appears nowhere in the
+    # uploaded material. Generation must still use the indexed chunks.
+    client, services = make_client(chunks=[], fallback_chunks=[make_chunk()])
+    course_id = create_course(client, name="Môn có tên không xuất hiện trong tài liệu")
+
+    response = client.post(
+        f"/api/courses/{course_id}/questions/generate", json={}
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["data"]["questions"]) == 1
+    assert services.retriever.fallback_calls == [
+        {"course_id": course_id, "top_k": 5}
+    ]
 
 
 def test_generate_rejects_more_than_the_prompt_limit():

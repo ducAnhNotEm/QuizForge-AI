@@ -1,0 +1,2 @@
+# Patches are byte-sensitive: never convert their line endings on checkout.
+docs/dify-patches/*.patch -text

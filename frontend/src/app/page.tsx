@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { api, QuizForgeApiError } from "@/lib/api";
 import {
+  getOrCreateLearnerId,
   loadAttempts,
   loadCustomTopics,
   saveAttempts,
@@ -11,17 +12,22 @@ import {
 import {
   BLOOM_META,
   type Course,
+  type DiagnosticSession,
   type DocumentRecord,
   type GenerateQuestionsRequest,
   type GenerateQuestionsResponse,
   type HealthData,
+  type LearnerProfile,
   type LocalAttemptRecord,
+  type OptionId,
   type PracticeMode,
+  type Recommendation,
   type RetrievalResult,
   type TargetMCQuestion,
 } from "@/lib/types";
 import { AppShell, type AppTab } from "@/components/AppShell";
 import { CreateCourseModal } from "@/components/CreateCourseModal";
+import { DiagnosticView } from "@/components/DiagnosticView";
 import {
   HistoryView,
   MasteryView,
@@ -64,6 +70,17 @@ export default function HomePage() {
   const [customTopics, setCustomTopics] = useState<string[]>([]);
   const [attempts, setAttempts] = useState<LocalAttemptRecord[]>([]);
 
+  // Backend learner profile + adaptive diagnostic session
+  const [learnerId, setLearnerId] = useState("local-learner");
+  const [profile, setProfile] = useState<LearnerProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [diagnosticSession, setDiagnosticSession] =
+    useState<DiagnosticSession | null>(null);
+  const [diagnosticStarting, setDiagnosticStarting] = useState(false);
+  const [diagnosticSubmitting, setDiagnosticSubmitting] = useState(false);
+  const [diagnosticError, setDiagnosticError] =
+    useState<QuizForgeApiError | null>(null);
+
   // Active Practice / Citation Split-Screen session
   const [practiceSession, setPracticeSession] = useState<{
     questions: TargetMCQuestion[];
@@ -88,6 +105,21 @@ export default function HomePage() {
     }
   }, []);
 
+  const refreshProfile = useCallback(
+    async (courseId: string, learner: string) => {
+      setProfileLoading(true);
+      try {
+        const next = await api.getLearnerProfile(courseId, learner);
+        setProfile(next);
+      } catch {
+        setProfile(null);
+      } finally {
+        setProfileLoading(false);
+      }
+    },
+    []
+  );
+
   const bootstrap = useCallback(async () => {
     try {
       const [h, cs] = await Promise.all([api.getHealth(), api.listCourses()]);
@@ -111,6 +143,7 @@ export default function HomePage() {
 
   useEffect(() => {
     setAttempts(loadAttempts());
+    setLearnerId(getOrCreateLearnerId());
     void bootstrap();
   }, [bootstrap]);
 
@@ -119,6 +152,9 @@ export default function HomePage() {
       setDocuments([]);
       setQuestions([]);
       setCustomTopics([]);
+      setProfile(null);
+      setDiagnosticSession(null);
+      setDiagnosticError(null);
       return;
     }
     setCustomTopics(loadCustomTopics(selectedCourseId));
@@ -126,8 +162,11 @@ export default function HomePage() {
     setGenerationResult(null);
     setUploadError(null);
     setUploadSuccess(null);
+    setDiagnosticSession(null);
+    setDiagnosticError(null);
     void refreshCourseData(selectedCourseId);
-  }, [selectedCourseId, refreshCourseData]);
+    void refreshProfile(selectedCourseId, learnerId);
+  }, [selectedCourseId, learnerId, refreshCourseData, refreshProfile]);
 
   const selectedCourse =
     courses.find((c) => c.id === selectedCourseId) || null;
@@ -278,6 +317,110 @@ export default function HomePage() {
     setPracticeSession({ questions: ordered, mode, inspectOnly });
   };
 
+  const handleStartDiagnostic = async () => {
+    if (!selectedCourseId) return;
+    setDiagnosticStarting(true);
+    setDiagnosticError(null);
+    try {
+      let pool = await api.listQuestions(selectedCourseId);
+
+      // The entry test is the first thing a learner should be able to do after
+      // uploading. When the bank is still too small, generate a short pool
+      // instead of sending them back to the workspace to figure it out. The
+      // quality gate can reject some drafts, so retry a couple of times before
+      // giving up: a single round is not guaranteed to reach 4 accepted items.
+      let rounds = 0;
+      while (pool.length < 4 && rounds < 3) {
+        rounds += 1;
+        const count = Math.min(10, Math.max(4, 6 - pool.length));
+        const generated = await api.generateQuestions(selectedCourseId, {
+          count,
+          bloom_level: "understand",
+          difficulty: "medium",
+          language: "vi",
+        });
+        setGenerationResult(generated);
+        const [freshQuestions, freshHealth] = await Promise.all([
+          api.listQuestions(selectedCourseId),
+          api.getHealth(),
+        ]);
+        setQuestions(freshQuestions);
+        setHealth(freshHealth);
+        if (freshQuestions.length <= pool.length) break;
+        pool = freshQuestions;
+      }
+
+      if (pool.length < 4) {
+        throw new QuizForgeApiError(
+          422,
+          "DIAGNOSTIC_NOT_READY",
+          `Kho hiện có ${pool.length} câu hỏi dùng được, cần ít nhất 4 câu để tạo bài kiểm tra.`
+        );
+      }
+
+      const session = await api.startDiagnostic(selectedCourseId, {
+        learner_id: learnerId,
+        question_count: 8,
+      });
+      setDiagnosticSession(session);
+      setActiveTab("diagnostic");
+    } catch (err) {
+      setDiagnosticError(
+        err instanceof QuizForgeApiError
+          ? err
+          : new QuizForgeApiError(
+              500,
+              "DIAGNOSTIC_ERROR",
+              "Không thể tạo bài kiểm tra đầu vào."
+            )
+      );
+      setActiveTab("diagnostic");
+    } finally {
+      setDiagnosticStarting(false);
+    }
+  };
+
+  const handleAnswerDiagnostic = async (
+    questionId: string,
+    optionId: OptionId | null
+  ) => {
+    if (!diagnosticSession) return;
+    setDiagnosticSubmitting(true);
+    setDiagnosticError(null);
+    try {
+      const updated = await api.answerDiagnostic(diagnosticSession.session_id, {
+        question_id: questionId,
+        selected_option_id: optionId,
+      });
+      setDiagnosticSession(updated);
+      if (updated.result && selectedCourseId) {
+        void refreshProfile(selectedCourseId, learnerId);
+      }
+    } catch (err) {
+      setDiagnosticError(
+        err instanceof QuizForgeApiError
+          ? err
+          : new QuizForgeApiError(
+              500,
+              "DIAGNOSTIC_ERROR",
+              "Không thể ghi nhận câu trả lời."
+            )
+      );
+    } finally {
+      setDiagnosticSubmitting(false);
+    }
+  };
+
+  const handlePracticeRecommendation = (recommendation: Recommendation) => {
+    const wanted = new Set(recommendation.question_ids);
+    const subset = questions.filter((question) => wanted.has(question.id));
+    handleStartPractice(
+      subset.length > 0 ? subset : questions,
+      "adaptive",
+      false
+    );
+  };
+
   const handleRecordAttempt = (attempt: LocalAttemptRecord) => {
     setAttempts((prev) => {
       const next = [...prev, attempt];
@@ -384,8 +527,26 @@ export default function HomePage() {
             onStartPractice={(mode) =>
               handleStartPractice(questions, mode, false)
             }
+            onStartDiagnostic={handleStartDiagnostic}
             onReviewQuestion={handleReviewQuestion}
             reviewingId={reviewingId}
+          />
+        )}
+
+        {activeTab === "diagnostic" && (
+          <DiagnosticView
+            course={selectedCourse}
+            profile={profile}
+            session={diagnosticSession}
+            availableQuestions={questions.length}
+            starting={diagnosticStarting}
+            submitting={diagnosticSubmitting}
+            profileLoading={profileLoading}
+            error={diagnosticError}
+            onStart={handleStartDiagnostic}
+            onAnswer={handleAnswerDiagnostic}
+            onPracticeRecommendation={handlePracticeRecommendation}
+            onOpenWorkspace={() => setActiveTab("workspace")}
           />
         )}
 
@@ -411,6 +572,7 @@ export default function HomePage() {
             courseId={selectedCourseId}
             courseName={selectedCourse?.name || "Tất cả học phần"}
             attempts={attempts}
+            profile={profile}
             onPracticeWeakest={() =>
               handleStartPractice(questions, "remedial", false)
             }
