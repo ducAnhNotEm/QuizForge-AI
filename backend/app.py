@@ -23,6 +23,7 @@ Every response follows the wrapper in ``docs/API_CONTRACT.md`` section 6:
 from __future__ import annotations
 
 import asyncio
+import logging
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -49,6 +50,14 @@ from backend.catalog import (
     DocumentRecord,
     DuplicateDocumentError,
     make_document_id,
+)
+from backend.concepts import (
+    ConceptCatalog,
+    ConceptConflictError,
+    ConceptNotFoundError,
+    ConceptRecord,
+    make_concept_id,
+    tag_questions,
 )
 from backend.documents import (
     MAX_FILE_SIZE_BYTES,
@@ -111,6 +120,9 @@ from backend.schemas import (
 
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 20
+MAX_AUTO_CONCEPTS = 8
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- #
@@ -124,6 +136,7 @@ class AppServices:
 
     courses: CourseCatalog = field(default_factory=CourseCatalog)
     questions: InMemoryQuestionBank = field(default_factory=InMemoryQuestionBank)
+    concepts: ConceptCatalog = field(default_factory=ConceptCatalog)
     parse_document: Callable[[Path], ParsedDocument] = default_parse_document
     index_document: Callable[..., Sequence[DocumentChunk]] = default_index_document
     retriever: Optional[CourseRetriever] = None
@@ -158,6 +171,11 @@ class GenerateQuestionsRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     status: Literal["accepted", "rejected"]
+
+
+class UpdateConceptRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    aliases: Optional[list[str]] = Field(default=None, max_length=10)
 
 
 class StartDiagnosticRequest(BaseModel):
@@ -241,6 +259,17 @@ def _document_data(record: DocumentRecord) -> dict[str, Any]:
 
 def _question_data(question: TargetMCQuestion) -> dict[str, Any]:
     return question.model_dump(mode="json")
+
+
+def _concept_data(concept: ConceptRecord) -> dict[str, Any]:
+    return {
+        "concept_id": concept.concept_id,
+        "course_id": concept.course_id,
+        "name": concept.name,
+        "aliases": list(concept.aliases),
+        "importance": concept.importance,
+        "source_doc_ids": list(concept.source_doc_ids),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -349,6 +378,17 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                     chunk_count=len(chunks),
                 )
 
+                # Concept extraction is best-effort: a document that indexed
+                # successfully must not fail because the tagger found nothing.
+                try:
+                    await run_in_threadpool(
+                        services.concepts.add_extracted, course_id, chunks
+                    )
+                except Exception:  # pragma: no cover - defensive boundary
+                    logger.warning(
+                        "concept extraction failed for course %s", course_id, exc_info=True
+                    )
+
         return _ok(
             {**_document_data(record), "upload_bytes": size},
             "Đã xử lý và lập chỉ mục tài liệu",
@@ -391,22 +431,168 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
         )
         return _ok(result.model_dump(mode="json"))
 
+    # ------------------------------------------------------------ concepts
+
+    @app.get("/api/courses/{course_id}/concepts")
+    async def list_concepts(course_id: str) -> JSONResponse:
+        services.courses.get_course(course_id)
+        return _ok(
+            [
+                _concept_data(concept)
+                for concept in services.concepts.list(course_id)
+            ]
+        )
+
+    @app.post("/api/courses/{course_id}/concepts/extract")
+    async def extract_course_concepts(course_id: str) -> JSONResponse:
+        services.courses.get_course(course_id)
+        retriever = _get_retriever(app, services)
+        vector_store = getattr(retriever, "vector_store", None)
+        getter = getattr(vector_store, "get_chunks", None)
+        if not callable(getter):
+            raise ApiError(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Vector store không hỗ trợ liệt kê chunk để trích xuất khái niệm",
+            )
+        chunks = await run_in_threadpool(getter, course_id=course_id)
+        if not chunks:
+            raise ApiError(
+                422,
+                "NO_CONTEXT",
+                "Chưa có đoạn tài liệu để trích xuất khái niệm",
+                {"course_id": course_id},
+            )
+        concepts = await run_in_threadpool(
+            services.concepts.extract, course_id, chunks
+        )
+        return _ok(
+            {
+                "concepts": [_concept_data(concept) for concept in concepts],
+                "extracted": len(concepts),
+            },
+            f"Đã trích xuất {len(concepts)} khái niệm",
+        )
+
+    @app.patch("/api/concepts/{concept_id}")
+    async def update_concept(
+        concept_id: str, payload: UpdateConceptRequest
+    ) -> JSONResponse:
+        try:
+            concept = services.concepts.update(
+                concept_id, name=payload.name, aliases=payload.aliases
+            )
+        except ConceptNotFoundError as exc:
+            raise ApiError(404, "CONCEPT_NOT_FOUND", str(exc)) from exc
+        except ConceptConflictError as exc:
+            raise ApiError(409, "CONCEPT_CONFLICT", str(exc)) from exc
+        return _ok(_concept_data(concept), "Đã cập nhật khái niệm")
+
     # ---------------------------------------------------------- questions
 
     @app.post("/api/courses/{course_id}/questions/generate")
     async def generate(course_id: str, payload: GenerateQuestionsRequest) -> JSONResponse:
         course = services.courses.get_course(course_id)
         retriever = _get_retriever(app, services)
-        query = (payload.query or payload.concept or course.name).strip()
-        retrieval = await run_in_threadpool(
-            retriever.retrieve,
-            query=query,
-            course_id=course_id,
-            top_k=services.default_top_k,
-            keyword_weight=services.keyword_weight,
-            neighbor_window=services.neighbor_window,
-        )
-        if not retrieval.chunks:
+
+        course_concepts = services.concepts.list(course_id)
+        by_id = {concept.concept_id: concept for concept in course_concepts}
+
+        requested: list[ConceptRecord] = []
+        if payload.concept_ids:
+            unknown = [
+                concept_id
+                for concept_id in payload.concept_ids
+                if concept_id not in by_id
+            ]
+            if unknown:
+                raise ApiError(
+                    422,
+                    "UNKNOWN_CONCEPT",
+                    "Một số concept_id không thuộc môn học này",
+                    {"concept_ids": unknown},
+                )
+            requested = [by_id[concept_id] for concept_id in payload.concept_ids]
+        elif course_concepts and not payload.query and not payload.concept:
+            # No explicit target: cover the most important concepts, one
+            # question per concept where the requested count allows it.
+            requested = course_concepts[: min(payload.count, MAX_AUTO_CONCEPTS)]
+
+        tagging_concepts = list(course_concepts)
+        concept_names = [concept.name for concept in requested]
+
+        if payload.concept:
+            cleaned = " ".join(payload.concept.split())
+            if cleaned:
+                matched = next(
+                    (
+                        concept
+                        for concept in course_concepts
+                        if concept.name.casefold() == cleaned.casefold()
+                    ),
+                    None,
+                )
+                if matched is None:
+                    matched = ConceptRecord(
+                        concept_id=make_concept_id(course_id, cleaned),
+                        course_id=course_id,
+                        name=cleaned,
+                        importance=1.0,
+                    )
+                    tagging_concepts.append(matched)
+                if matched not in requested:
+                    requested.insert(0, matched)
+                if cleaned.casefold() not in {name.casefold() for name in concept_names}:
+                    concept_names.insert(0, cleaned)
+        concept_names = concept_names[:MAX_AUTO_CONCEPTS]
+
+        explicit_query = (payload.query or payload.concept or "").strip()
+        chunks = []
+        if explicit_query:
+            query = explicit_query
+            retrieval = await run_in_threadpool(
+                retriever.retrieve,
+                query=query,
+                course_id=course_id,
+                top_k=services.default_top_k,
+                keyword_weight=services.keyword_weight,
+                neighbor_window=services.neighbor_window,
+            )
+            chunks = list(retrieval.chunks)
+        elif concept_names:
+            query = ", ".join(concept_names)
+            per_concept = max(
+                1,
+                services.default_top_k // max(1, min(len(concept_names), 4)),
+            )
+            seen: set[str] = set()
+            for concept_name in concept_names:
+                retrieval = await run_in_threadpool(
+                    retriever.retrieve,
+                    query=concept_name,
+                    course_id=course_id,
+                    top_k=per_concept,
+                    keyword_weight=services.keyword_weight,
+                    neighbor_window=services.neighbor_window,
+                )
+                for chunk in retrieval.chunks:
+                    key = chunk.chunk_id or f"{chunk.doc_id}:{chunk.chunk_index}"
+                    if key not in seen:
+                        seen.add(key)
+                        chunks.append(chunk)
+        else:
+            query = course.name.strip()
+            retrieval = await run_in_threadpool(
+                retriever.retrieve,
+                query=query,
+                course_id=course_id,
+                top_k=services.default_top_k,
+                keyword_weight=services.keyword_weight,
+                neighbor_window=services.neighbor_window,
+            )
+            chunks = list(retrieval.chunks)
+
+        if not chunks:
             # The retrieval query is often just the course name, which may not
             # appear in the material at all. Fall back to evenly sampled course
             # chunks instead of failing the very first action after upload.
@@ -415,7 +601,8 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 course_id=course_id,
                 top_k=services.default_top_k,
             )
-        if not retrieval.chunks:
+            chunks = list(retrieval.chunks)
+        if not chunks:
             raise ApiError(
                 422,
                 "NO_CONTEXT",
@@ -424,35 +611,35 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             )
 
         existing_stems = services.questions.stems(course_id)
-        if services.llm_client is not None:
-            outcome = await generate_validated_questions(
-                retrieval.chunks,
+
+        async def _run_generation(llm_client: LLMClient):
+            return await generate_validated_questions(
+                chunks,
                 course_name=course.name,
                 course_id=course_id,
                 bloom_level=payload.bloom_level,
                 difficulty=payload.difficulty,
-                llm_client=services.llm_client,
+                llm_client=llm_client,
                 count=payload.count,
                 concept=payload.concept,
+                concepts=concept_names,
                 language=payload.language,
-                concept_ids=payload.concept_ids,
                 existing_stems=existing_stems,
             )
+
+        if services.llm_client is not None:
+            outcome = await _run_generation(services.llm_client)
         else:
             async with LLMClient.from_env() as llm_client:
-                outcome = await generate_validated_questions(
-                    retrieval.chunks,
-                    course_name=course.name,
-                    course_id=course_id,
-                    bloom_level=payload.bloom_level,
-                    difficulty=payload.difficulty,
-                    llm_client=llm_client,
-                    count=payload.count,
-                    concept=payload.concept,
-                    language=payload.language,
-                    concept_ids=payload.concept_ids,
-                    existing_stems=existing_stems,
-                )
+                outcome = await _run_generation(llm_client)
+
+        # The model writes questions; the deterministic tagger assigns the
+        # concept IDs, then balances so requested concepts are represented.
+        tag_questions(
+            outcome.quality.questions,
+            tagging_concepts,
+            requested_ids=[concept.concept_id for concept in requested],
+        )
 
         questions = services.questions.add_many(outcome.quality.questions)
         return _ok(

@@ -60,6 +60,37 @@ def test_generate_questions_builds_prompt_and_keeps_source_handoff():
     asyncio.run(scenario())
 
 
+def test_generate_questions_forwards_the_concept_list_to_the_prompt():
+    async def scenario():
+        llm_client = FakeLLMClient()
+        chunk = RetrievedChunk(
+            chunk_id="chunk-1",
+            doc_id="doc-1",
+            course_id="course-1",
+            file_name="lesson.txt",
+            page=2,
+            chunk_index=0,
+            content="Tìm kiếm nhị phân áp dụng cho mảng đã sắp xếp.",
+            score=0.9,
+        )
+
+        await generate_questions(
+            [chunk],
+            course_name="Cấu trúc dữ liệu",
+            bloom_level="understand",
+            difficulty="easy",
+            concepts=["Tìm kiếm nhị phân", "Sắp xếp nhanh"],
+            llm_client=llm_client,
+        )
+
+        user = llm_client.payload.messages[1]["content"]
+        assert "Các khái niệm cần bao phủ" in user
+        assert "  + Tìm kiếm nhị phân" in user
+        assert "  + Sắp xếp nhanh" in user
+
+    asyncio.run(scenario())
+
+
 def test_generate_validated_questions_closes_the_loop():
     valid_question = {
         "question": "Tìm kiếm nhị phân yêu cầu điều kiện gì ở mảng đầu vào?",

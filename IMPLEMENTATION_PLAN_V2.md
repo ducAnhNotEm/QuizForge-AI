@@ -86,7 +86,7 @@ Bằng chứng tại thời điểm viết tài liệu:
 ```powershell
 # Backend
 python -m pytest -q tests
-# 258 passed, 1 warning in 8.28s
+# 278 passed, 1 warning in 6.71s
 
 # Frontend
 cd frontend
@@ -105,6 +105,9 @@ npm run build      # OK
 | GET/POST | `/api/courses` | Có |
 | POST/GET | `/api/courses/{course_id}/documents` | Có |
 | GET | `/api/courses/{course_id}/search` | Có, hỗ trợ `keyword_weight`, `neighbor_window` |
+| GET | `/api/courses/{course_id}/concepts` | Có (WS-1) |
+| POST | `/api/courses/{course_id}/concepts/extract` | Có (WS-1) |
+| PATCH | `/api/concepts/{concept_id}` | Có (WS-1) |
 | POST | `/api/courses/{course_id}/questions/generate` | Có |
 | GET | `/api/courses/{course_id}/questions` | Có, lọc `status` |
 | GET | `/api/questions/{question_id}` | Có |
@@ -121,11 +124,12 @@ npm run build      # OK
 | `backend/app.py` | FastAPI factory, toàn bộ route, `AppServices`, error handlers | ~800 dòng; chưa tách router |
 | `backend/schemas.py` | Toàn bộ Pydantic schema, gồm `TargetMCQuestion`, diagnostic/profile, `Concept`, `AttemptRecord`, `ConceptMastery` | 3 schema cuối **chưa được dùng** |
 | `backend/catalog.py` | `CourseCatalog`, `DocumentRecord` in-memory, chống trùng SHA-256 | Mất khi restart |
+| `backend/concepts.py` | `ConceptRecord`, `ConceptCatalog`, trích xuất n-gram, gắn `concept_ids` | In-memory; ID ổn định theo course + tên |
 | `backend/question_bank.py` | `InMemoryQuestionBank`, review status | Mất khi restart |
 | `backend/learning.py` | `LearningService`: session, chọn câu, ability, mastery, profile, recommendation | In-memory, có lock |
 | `backend/retrieval.py` | `CourseRetriever`, hybrid rerank, `retrieve_fallback`, `_sample_evenly` | Đã port từ Dify |
-| `backend/generation.py` | Pipeline generate → parse → quality gate → adapter | Có retry/refusal |
-| `backend/prompts.py` | Prompt MCQ, `PROMPT_VERSION = "mcq-v1.1"` | Chưa hỗ trợ danh sách concept |
+| `backend/generation.py` | Pipeline generate → parse → quality gate → adapter | Có retry/refusal, nhận danh sách concept |
+| `backend/prompts.py` | Prompt MCQ, `PROMPT_VERSION = "mcq-v1.2"` | Hỗ trợ danh sách concept cần bao phủ |
 | `backend/quality_gate.py` | Kiểm tra schema, trùng stem, nguồn, distractor | |
 | `backend/llm_client.py` | Gemini/OpenAI/Ollama, retry, timeout | |
 | `frontend/src/app/page.tsx` | State trung tâm, gọi API, retry generation | |
@@ -136,7 +140,7 @@ npm run build      # OK
 ### 1.5. Hạn chế đã biết (phải ghi vào báo cáo)
 
 1. **Toàn bộ dữ liệu mất khi restart backend**: course, document metadata, question, diagnostic session, profile đều in-memory. Vector store Chroma thì persist, nhưng metadata quan hệ thì không.
-2. **`concept_ids` gần như luôn rỗng.** `GenerateQuestionsRequest.concept_ids` chỉ được truyền vào metadata của câu hỏi, không ảnh hưởng prompt/retrieval. Kết quả: `_topic_for()` rơi về `bloom:<level>`, thường chỉ có một topic.
+2. **`concept_ids` từng gần như luôn rỗng.** ~~`GenerateQuestionsRequest.concept_ids` chỉ được truyền vào metadata của câu hỏi, không ảnh hưởng prompt/retrieval.~~ **Đã xử lý một phần ở WS-1 (2026-12-10):** upload tự trích xuất khái niệm, generate tự chọn tối đa 8 concept, truy vấn theo từng concept và gắn nhãn deterministic sau quality gate. Chất lượng vẫn phụ thuộc tài liệu và catalog còn in-memory.
 3. **Diagnostic là ước lượng, không phải trắc nghiệm chuẩn hóa.** Ability cập nhật bằng `0.25 * (observed - expected)`, chưa hiệu chỉnh độ khó thật, chưa có SE chuẩn.
 4. **Mastery là EMA `0.7*old + 0.3*score`, khởi tạo 0.5.** Topic mới trả lời 1 câu sai sẽ thành 0.35; 1 câu đúng thành 0.65. Con số này rất nhạy với may mắn.
 5. **Practice attempt chỉ nằm ở `localStorage`**, không cập nhật profile backend. Recommendation trả `question_ids` nhưng frontend chưa chắc đã dùng hết.
@@ -240,6 +244,11 @@ Không tách router trước demo để tránh conflict.
 ## 4. Các workstream chi tiết
 
 ### WS-1 — Trích xuất khái niệm và gắn `concept_ids` (P0)
+
+> **Trạng thái:** đã triển khai trên nhánh `feature/concept-tagging` (2026-12-10).
+> Backend 278 test pass; prompt `mcq-v1.2`; 3 endpoint concept đã có trong
+> `docs/API_CONTRACT.md`. Phần còn lại: kiểm chứng trên tài liệu thật và đo số
+> topic trong profile diagnostic.
 
 #### Mục tiêu
 
@@ -422,9 +431,9 @@ Nếu extraction lỗi, **không** làm hỏng upload: log warning, trả docume
 - [ ] Upload một tài liệu thật tạo ra 5–12 concept.
 - [ ] Sinh 8 câu với `concept_ids=[]` cho ra ≥ 4 concept khác nhau.
 - [ ] Diagnostic trên pool đó có ≥ 4 topic trong profile.
-- [ ] `PROMPT_VERSION` đã tăng; test snapshot prompt cập nhật.
-- [ ] Không làm hỏng 258 test cũ.
-- [ ] `docs/API_CONTRACT.md` có 3 endpoint concept.
+- [x] `PROMPT_VERSION` đã tăng; test snapshot prompt cập nhật.
+- [x] Không làm hỏng 258 test cũ (278 passed).
+- [x] `docs/API_CONTRACT.md` có 3 endpoint concept.
 
 **Ước lượng:** 2–3 ngày (SV1), 1 ngày test/tích hợp (SV3).
 
