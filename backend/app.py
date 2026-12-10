@@ -280,6 +280,17 @@ def _concept_data(concept: ConceptRecord) -> dict[str, Any]:
 def create_app(services: Optional[AppServices] = None) -> FastAPI:
     """Build the app around an explicit ``AppServices`` bundle."""
     services = services or AppServices()
+    if services.learning.concept_name_resolver is None:
+        # Concept ids are opaque hashes; bind a resolver so diagnostic feedback
+        # and the learner profile show "Mạng cảm biến không dây" instead of
+        # "70e96605c689".
+        def _resolve_concept_name(concept_id: str) -> Optional[str]:
+            try:
+                return services.concepts.get(concept_id).name
+            except ConceptNotFoundError:
+                return None
+
+        services.learning.concept_name_resolver = _resolve_concept_name
     app = FastAPI(
         title="QuizForge-AI",
         version="0.1.0",

@@ -25,8 +25,9 @@ Design choices (kept intentionally small for an MVP):
 
 Topics are derived from ``TargetMCQuestion.concept_ids`` when a generated
 question carries them. When it does not, the Bloom level is used as the
-dimension name (Nhận biết/Thông hiểu/...). That fallback keeps the profile
-useful for the current generation pipeline, which does not yet emit concepts.
+dimension name (Nhận biết/Thông hiểu/...). Concept ids are opaque hashes, so
+callers may inject a resolver that maps an id to the concept's display name;
+without it the id is humanised as a last-resort label.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from backend.schemas import (
     BloomLevel,
@@ -109,12 +110,23 @@ def _humanize_topic(topic: str) -> str:
     return cleaned[:1].upper() + cleaned[1:]
 
 
-def _topic_for(question: TargetMCQuestion) -> tuple[str, str]:
+# Maps an opaque concept id to its display name, or ``None`` when unknown.
+ConceptNameResolver = Callable[[str], Optional[str]]
+
+
+def _topic_for(
+    question: TargetMCQuestion,
+    concept_name_resolver: Optional[ConceptNameResolver] = None,
+) -> tuple[str, str]:
     """Return a stable topic id and a human-readable name for a question."""
     for concept_id in question.concept_ids:
         cleaned = concept_id.strip()
-        if cleaned:
-            return f"concept:{cleaned}", _humanize_topic(cleaned)
+        if not cleaned:
+            continue
+        name: Optional[str] = None
+        if concept_name_resolver is not None:
+            name = concept_name_resolver(cleaned)
+        return f"concept:{cleaned}", name or _humanize_topic(cleaned)
     return (
         f"bloom:{question.bloom_level.value}",
         _BLOOM_TOPIC_NAMES[question.bloom_level],
@@ -253,10 +265,25 @@ class _SessionState:
 class LearningService:
     """Thread-safe in-memory diagnostic sessions and learner profiles."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        concept_name_resolver: Optional[ConceptNameResolver] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._sessions: dict[str, _SessionState] = {}
         self._profiles: dict[tuple[str, str], _ProfileState] = {}
+        self.concept_name_resolver = concept_name_resolver
+
+    def _topic_label(self, topic_id: str, fallback: str) -> str:
+        """Prefer the live concept name over a name snapshotted earlier."""
+        resolver = self.concept_name_resolver
+        prefix = "concept:"
+        if resolver is not None and topic_id.startswith(prefix):
+            name = resolver(topic_id[len(prefix):])
+            if name:
+                return name
+        return fallback
 
     # ------------------------------------------------------------- public API
 
@@ -269,7 +296,7 @@ class LearningService:
         question_count: int = DEFAULT_DIAGNOSTIC_QUESTIONS,
     ) -> DiagnosticSession:
         """Create a session and serve the first question."""
-        pool = _build_pool(questions)
+        pool = _build_pool(questions, self.concept_name_resolver)
         if len(pool) < MIN_DIAGNOSTIC_POOL:
             raise DiagnosticNotReadyError(len(pool), MIN_DIAGNOSTIC_POOL)
 
@@ -388,14 +415,17 @@ class LearningService:
         questions: Sequence[TargetMCQuestion],
     ) -> LearnerProfile:
         """Return the cumulative profile for one learner in one course."""
-        pool = _build_pool(questions)
+        pool = _build_pool(questions, self.concept_name_resolver)
         with self._lock:
             state = self._profiles.get((course_id, learner_id))
 
         topic_names = {item.topic_id: item.topic_name for item in pool}
         if state is not None:
             for topic_id, topic_state in state.topics.items():
-                topic_names.setdefault(topic_id, topic_state.name)
+                topic_names.setdefault(
+                    topic_id,
+                    self._topic_label(topic_id, topic_state.name),
+                )
 
         topics = [
             self._topic_mastery(topic_id, name, state)
@@ -632,7 +662,10 @@ class LearningService:
 # --------------------------------------------------------------------------- #
 
 
-def _build_pool(questions: Sequence[TargetMCQuestion]) -> list[_PoolQuestion]:
+def _build_pool(
+    questions: Sequence[TargetMCQuestion],
+    concept_name_resolver: Optional[ConceptNameResolver] = None,
+) -> list[_PoolQuestion]:
     """Snapshot usable questions, excluding rejected ones and duplicates."""
     seen: set[str] = set()
     pool: list[_PoolQuestion] = []
@@ -640,7 +673,7 @@ def _build_pool(questions: Sequence[TargetMCQuestion]) -> list[_PoolQuestion]:
         if question.status == QuestionStatus.REJECTED or question.id in seen:
             continue
         seen.add(question.id)
-        topic_id, topic_name = _topic_for(question)
+        topic_id, topic_name = _topic_for(question, concept_name_resolver)
         pool.append(
             _PoolQuestion(
                 question=question,
