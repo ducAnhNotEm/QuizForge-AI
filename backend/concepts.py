@@ -34,15 +34,17 @@ from backend.schemas import DocumentChunk, RetrievedChunk, TargetMCQuestion
 DEFAULT_MAX_CONCEPTS = 12
 DEFAULT_MIN_FREQUENCY = 2
 MIN_SINGLE_TOKEN_FREQUENCY = 3
-MAX_NGRAM_TOKENS = 5
+MAX_NGRAM_TOKENS = 7
 MIN_CONCEPT_CHARS = 4
 MAX_CONCEPT_CHARS = 80
 TAG_THRESHOLD = 0.34
 COVERAGE_THRESHOLD = 0.20
 MAX_CONCEPTS_PER_QUESTION = 2
 
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-_SENTENCE_RE = re.compile(r"[.!?;:\n\r]+")
+_TOKEN_RE = re.compile(r"\d+(?:\.\d+)+|[^\W_]+", re.UNICODE)
+_SENTENCE_RE = re.compile(r"[!?;:\n\r]+|\.(?=\s|$)")
+_PARAGRAPH_RE = re.compile(r"\n[ \t]*\n+")
+_PAREN_RE = re.compile(r"[()\[\]{}]")
 
 class ConceptNotFoundError(KeyError):
     """No concept with the requested ID exists."""
@@ -67,10 +69,9 @@ class ConceptRecord:
 
 def _strip_accents(text: str) -> str:
     decomposed = unicodedata.normalize("NFD", text)
-    without_marks = "".join(
-        char for char in decomposed if not unicodedata.combining(char)
-    )
-    return without_marks.replace("đ", "d").replace("Đ", "D")
+    # Keep đ/Đ: it is a distinct Vietnamese letter, not an accent. Folding it
+    # to "d" would make "dây" (wire) collide with the stopword "đây" (this).
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
 
 
 def fold_text(text: str) -> str:
@@ -82,17 +83,18 @@ def normalize_text(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).casefold().split())
 
 
-# Function words only. Content words such as "bài", "hình" or "trang" stay out
-# on purpose: they are common in technical phrases ("bài toán", "hình cây").
-# Stored folded so matching is accent-insensitive ("hơn" == "hon").
+# Function words and generic instruction verbs. Content words such as "bài",
+# "hình" or "trang" stay out on purpose: they are common in technical phrases
+# ("bài toán", "hình cây"). Stored folded so matching is accent-insensitive.
 _STOPWORDS = frozenset(
     fold_text(word)
     for word in """
     và của là có cho trong một những các được với để khi này đó từ theo trên dưới
     ra vào như thì mà nếu vì nên cũng sẽ đã đang bị bởi tại qua sau trước giữa
-    mỗi mọi cả rằng thể cần phải không chỉ còn rất nhiều ít hơn kém nhưng hoặc
+    mỗi mọi cả rằng thể cần phải chỉ còn rất nhiều ít hơn kém nhưng hoặc
     vì do nếu thì hay về bằng tới lui lại nữa đây kia ấy nào sao vậy thế
     tôi bạn anh chị em chúng ta họ nó mình ai gì đâu đấy
+    ở đến gồm bao dựa xem đoán biết hiểu dùng từng dành
     the a an of to in for on with and or is are was were be been being this that
     these those as by from at it its we you they he she not no can may will would
     should could has have had do does did but if then than so such into over under
@@ -117,12 +119,31 @@ def _phrase_key(tokens: Sequence[str]) -> str:
 def _display_phrase(tokens: Sequence[str]) -> str:
     if not tokens:
         return ""
-    cleaned = " ".join(token.strip() for token in tokens if token.strip()).lower()
+    cleaned_tokens: list[str] = []
+    for token in tokens:
+        stripped = token.strip()
+        if not stripped:
+            continue
+        # Keep acronyms and mixed-case units (IEEE, RREQ, WiFi, 4G) readable;
+        # only normalise ordinary words to sentence case.
+        if (
+            (stripped.isupper() and len(stripped) >= 2)
+            or any(char.isupper() for char in stripped[1:])
+        ):
+            cleaned_tokens.append(stripped)
+        else:
+            cleaned_tokens.append(stripped.lower())
+    cleaned = " ".join(cleaned_tokens)
     return cleaned[:1].upper() + cleaned[1:] if cleaned else ""
 
 
 def _is_stopword(token: str) -> bool:
     return fold_text(token) in _STOPWORDS
+
+
+# "không" is allowed inside technical compounds ("không dây" = wireless) but
+# must not become a concept on its own.
+_STANDALONE_BLOCKLIST = frozenset({fold_text("không")})
 
 
 def _is_candidate(tokens: Sequence[str]) -> bool:
@@ -132,7 +153,18 @@ def _is_candidate(tokens: Sequence[str]) -> bool:
         return False
     if any(_is_stopword(token) for token in tokens):
         return False
-    if all(token.isdigit() for token in tokens):
+    if (
+        fold_text(tokens[0]) in _STANDALONE_BLOCKLIST
+        or fold_text(tokens[-1]) in _STANDALONE_BLOCKLIST
+    ):
+        # Edge negation usually marks a truncated fragment ("dự trữ hiện không").
+        return False
+    if any(token.isdigit() for token in tokens):
+        # Page numbers, list indices and table columns are not concepts.
+        return False
+    if sum(1 for token in tokens if len(token) == 1) >= 2:
+        # Fragments of formulas such as "d u min d z" are not concepts;
+        # a single short symbol ("log n") is still allowed.
         return False
     phrase = " ".join(tokens)
     if not (MIN_CONCEPT_CHARS <= len(phrase) <= MAX_CONCEPT_CHARS):
@@ -144,6 +176,25 @@ def _is_candidate(tokens: Sequence[str]) -> bool:
 
 def _phrase_contains(longer: str, shorter: str) -> bool:
     return f" {shorter} " in f" {longer} "
+
+
+def _sentences(content: str) -> list[str]:
+    """Join PDF soft line wraps before splitting into sentences.
+
+    pypdf keeps a newline at every visual line, so a phrase such as
+    "Kỹ thuật truyền năng\\nlượng" would otherwise be cut into two n-grams.
+    Blank lines still separate paragraphs; single newlines become spaces.
+    """
+    sentences: list[str] = []
+    for paragraph in _PARAGRAPH_RE.split(content):
+        paragraph = _PAREN_RE.sub(". ", paragraph)
+        joined = " ".join(paragraph.split())
+        if not joined:
+            continue
+        sentences.extend(
+            part for part in _SENTENCE_RE.split(joined) if part.strip()
+        )
+    return sentences
 
 
 @dataclass
@@ -229,7 +280,7 @@ def extract_concepts(
         doc_id = _chunk_doc_id(chunk)
         content = _chunk_content(chunk)
         is_first = first_chunk_by_doc.get(doc_id) == content
-        for sentence in _SENTENCE_RE.split(content):
+        for sentence in _sentences(content):
             tokens = _tokens(sentence)
             if not tokens:
                 continue

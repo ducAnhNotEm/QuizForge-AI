@@ -86,7 +86,7 @@ Bằng chứng tại thời điểm viết tài liệu:
 ```powershell
 # Backend
 python -m pytest -q tests
-# 278 passed, 1 warning in 6.71s
+# 282 passed, 1 warning in 6.62s
 
 # Frontend
 cd frontend
@@ -246,9 +246,16 @@ Không tách router trước demo để tránh conflict.
 ### WS-1 — Trích xuất khái niệm và gắn `concept_ids` (P0)
 
 > **Trạng thái:** đã triển khai trên nhánh `feature/concept-tagging` (2026-12-10).
-> Backend 278 test pass; prompt `mcq-v1.2`; 3 endpoint concept đã có trong
-> `docs/API_CONTRACT.md`. Phần còn lại: kiểm chứng trên tài liệu thật và đo số
-> topic trong profile diagnostic.
+> Backend 282 test pass; prompt `mcq-v1.2`; 3 endpoint concept đã có trong
+> `docs/API_CONTRACT.md`.
+>
+> **Đã thử tài liệu thật (2026-12-11):** 3 PDF `Mạng nâng cao 4/5/6` qua route
+> upload, mỗi tài liệu cho 12 concept; các concept chính đọc được: `Mạng cảm
+> biến không dây`, `Giao thức định tuyến`, `Thông điệp yêu cầu tuyến rreq`,
+> `Thông điệp lỗi tuyến rerr`, `Chuẩn truyền thông IEEE 802.15.4`. Chất lượng
+> còn lẫn vài cụm generic/fragment, cần duyệt tay hoặc tinh chỉnh thêm.
+>
+> **Còn lại:** sinh 8 câu và đo số topic thật trong profile diagnostic.
 
 #### Mục tiêu
 
@@ -428,11 +435,11 @@ Nếu extraction lỗi, **không** làm hỏng upload: log warning, trả docume
 
 #### Definition of Done
 
-- [ ] Upload một tài liệu thật tạo ra 5–12 concept.
+- [x] Upload một tài liệu thật tạo ra 5–12 concept (3 PDF Mạng nâng cao: 12 concept/tài liệu).
 - [ ] Sinh 8 câu với `concept_ids=[]` cho ra ≥ 4 concept khác nhau.
 - [ ] Diagnostic trên pool đó có ≥ 4 topic trong profile.
 - [x] `PROMPT_VERSION` đã tăng; test snapshot prompt cập nhật.
-- [x] Không làm hỏng 258 test cũ (278 passed).
+- [x] Không làm hỏng 258 test cũ (282 passed).
 - [x] `docs/API_CONTRACT.md` có 3 endpoint concept.
 
 **Ước lượng:** 2–3 ngày (SV1), 1 ngày test/tích hợp (SV3).
