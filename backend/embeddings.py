@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence
 
@@ -232,13 +233,33 @@ class OllamaEmbeddingProvider:
 
 @dataclass(frozen=True)
 class GeminiEmbeddingProvider:
-    """Embedding provider using Google Gemini's embedding API."""
+    """Embedding provider using Google Gemini's embedding API.
+
+    The free tier answers 429 when a course is indexed in quick succession, so
+    requests are retried with exponential backoff (honouring ``Retry-After``)
+    instead of failing the whole upload on the first quota hiccup.
+    """
 
     model: str = "gemini-embedding-001"
     api_key: Optional[str] = None
     base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     batch_size: int = 50
     timeout_seconds: float = 60.0
+    max_retries: int = 3
+    backoff_base_seconds: float = 1.0
+    backoff_max_seconds: float = 8.0
+    # Test hook (e.g. ``httpx.MockTransport``); not part of equality or repr.
+    transport: Any = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.model.strip():
+            raise ValueError("Gemini embedding model must not be empty.")
+        if self.batch_size < 1:
+            raise ValueError("Gemini embedding batch_size must be positive.")
+        if self.max_retries < 0:
+            raise ValueError("Gemini embedding max_retries must be zero or positive.")
+        if self.backoff_base_seconds < 0 or self.backoff_max_seconds < 0:
+            raise ValueError("Gemini embedding backoff values must be zero or positive.")
 
     @property
     def model_name(self) -> str:
@@ -252,6 +273,41 @@ class GeminiEmbeddingProvider:
     def resolved_document_prefix(self) -> str:
         return ""
 
+    def _client(self) -> httpx.Client:
+        return httpx.Client(timeout=self.timeout_seconds, transport=self.transport)
+
+    def _sleep_before_retry(self, attempt: int, response: Optional[httpx.Response]) -> None:
+        delay = min(
+            self.backoff_base_seconds * (2**attempt), self.backoff_max_seconds
+        )
+        if response is not None:
+            retry_after = response.headers.get("retry-after")
+            if retry_after:
+                try:
+                    delay = max(delay, float(retry_after))
+                except ValueError:
+                    pass
+        if delay > 0:
+            time.sleep(delay)
+
+    def _post_json(
+        self, client: httpx.Client, url: str, body: dict
+    ) -> dict:
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = client.post(url, json=body)
+                retryable = response.status_code == 429 or response.status_code >= 500
+                if retryable and attempt < self.max_retries:
+                    self._sleep_before_retry(attempt, response)
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except httpx.TransportError:
+                if attempt >= self.max_retries:
+                    raise
+                self._sleep_before_retry(attempt, None)
+        raise AssertionError("retry loop exhausted without a result")
+
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
@@ -264,7 +320,7 @@ class GeminiEmbeddingProvider:
         # once per call, then fanned back out to its original positions.
         unique_texts, positions = _unique_with_positions(list(texts))
         unique_vectors: list[list[float]] = []
-        with httpx.Client(timeout=self.timeout_seconds) as client:
+        with self._client() as client:
             for i in range(0, len(unique_texts), self.batch_size):
                 batch = unique_texts[i : i + self.batch_size]
                 body = {
@@ -277,9 +333,7 @@ class GeminiEmbeddingProvider:
                     ]
                 }
                 try:
-                    resp = client.post(url, json=body)
-                    resp.raise_for_status()
-                    data = resp.json()
+                    data = self._post_json(client, url, body)
                 except Exception as exc:
                     raise EmbeddingError(f"Gemini embedding failed: {exc}") from exc
 
@@ -297,11 +351,9 @@ class GeminiEmbeddingProvider:
             raise EmbeddingError("GEMINI_API_KEY is required for Gemini embedding")
         url = f"{self.base_url.rstrip('/')}/models/{self.model}:embedContent?key={key}"
         body = {"content": {"parts": [{"text": text}]}}
-        with httpx.Client(timeout=self.timeout_seconds) as client:
+        with self._client() as client:
             try:
-                resp = client.post(url, json=body)
-                resp.raise_for_status()
-                data = resp.json()
+                data = self._post_json(client, url, body)
             except Exception as exc:
                 raise EmbeddingError(f"Gemini query embedding failed: {exc}") from exc
 
@@ -333,6 +385,13 @@ def create_embedding_provider() -> EmbeddingProvider:
             api_key=os.getenv("GEMINI_API_KEY"),
             batch_size=_env_number("QUIZFORGE_EMBEDDING_BATCH_SIZE", "50", int),
             timeout_seconds=_env_number("QUIZFORGE_EMBEDDING_TIMEOUT_SECONDS", "60", float),
+            max_retries=_env_number("QUIZFORGE_EMBEDDING_MAX_RETRIES", "3", int),
+            backoff_base_seconds=_env_number(
+                "QUIZFORGE_EMBEDDING_BACKOFF_SECONDS", "1.0", float
+            ),
+            backoff_max_seconds=_env_number(
+                "QUIZFORGE_EMBEDDING_BACKOFF_MAX_SECONDS", "8.0", float
+            ),
         )
     if provider_name != "ollama":
         raise ValueError(

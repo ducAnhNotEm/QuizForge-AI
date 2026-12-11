@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import AppServices, create_app
 from backend.catalog import CourseCatalog
+from backend.concepts import ConceptCatalog, ConceptRecord, make_concept_id
 from backend.question_bank import InMemoryQuestionBank
 from backend.schemas import (
     BloomLevel,
@@ -208,6 +209,73 @@ def test_correct_answer_reveals_explanation_and_updates_mastery():
     assert profile["answered"] == 1
     assert profile["topics"][0]["attempts"] == 1
     assert profile["topics"][0]["mastery"] == 0.65
+
+
+def test_concept_ids_are_shown_with_their_display_name():
+    services = AppServices(
+        courses=CourseCatalog(),
+        questions=InMemoryQuestionBank(),
+    )
+    client = TestClient(create_app(services))
+    course = client.post(
+        "/api/courses",
+        json={"name": "Mạng nâng cao", "description": "Môn mẫu"},
+    ).json()["data"]
+
+    concept_id = make_concept_id(course["id"], "Mạng cảm biến không dây")
+    services.concepts = ConceptCatalog(
+        [
+            ConceptRecord(
+                concept_id=concept_id,
+                course_id=course["id"],
+                name="Mạng cảm biến không dây",
+                importance=0.8,
+            )
+        ]
+    )
+    for index in range(4):
+        services.questions.add(
+            build_question(
+                course["id"],
+                index,
+                difficulty="medium",
+                concept_ids=[concept_id],
+            )
+        )
+
+    session = start(client, course["id"]).json()["data"]
+    first = answer(client, services, session).json()["data"]
+    assert first["feedback"]["topic_id"] == f"concept:{concept_id}"
+    assert first["feedback"]["topic_name"] == "Mạng cảm biến không dây"
+
+    session = first
+    while session["status"] == "in_progress":
+        session = answer(client, services, session).json()["data"]
+
+    result = session["result"]
+    assert result["weakest_topic"]["topic_id"] == f"concept:{concept_id}"
+    assert result["weakest_topic"]["name"] == "Mạng cảm biến không dây"
+    assert result["recommendation"]["topic_name"] == "Mạng cảm biến không dây"
+
+    profile = client.get(
+        f"/api/courses/{course['id']}/profile",
+        params={"learner_id": "learner-1"},
+    ).json()["data"]
+    assert [topic["name"] for topic in profile["topics"]] == [
+        "Mạng cảm biến không dây"
+    ]
+    assert "Mạng cảm biến không dây" in profile["recommendation"]["title"]
+
+
+def test_unknown_concept_id_falls_back_to_a_humanised_label():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium", "concept_ids": ["concept_unknown"]} for _ in range(4)]
+    )
+
+    session = start(client, course_id).json()["data"]
+    feedback = answer(client, services, session).json()["data"]["feedback"]
+
+    assert feedback["topic_name"] == "Unknown"
 
 
 def test_skipping_a_question_counts_as_wrong_and_is_recorded():

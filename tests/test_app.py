@@ -121,6 +121,14 @@ def fake_parse_document(path):
     )
 
 
+INDEXED_TEXT = (
+    "Cây nhị phân tìm kiếm là một cấu trúc dữ liệu quan trọng. "
+    "Cây nhị phân tìm kiếm cho phép tìm kiếm nhanh. "
+    "Sắp xếp nhanh chia mảng thành hai phần. "
+    "Sắp xếp nhanh có độ phức tạp trung bình thấp."
+)
+
+
 def fake_index_document(document, *, doc_id, course_id, **kwargs):
     return [
         DocumentChunk(
@@ -129,7 +137,7 @@ def fake_index_document(document, *, doc_id, course_id, **kwargs):
             course_id=course_id,
             file_name=document.file_name,
             page=None,
-            content="Nội dung tài liệu đủ dài để lập chỉ mục.",
+            content=INDEXED_TEXT,
             chunk_index=0,
         )
     ]
@@ -270,6 +278,115 @@ def test_upload_rejects_oversized_file():
     response = upload(client, course_id, content=b"0123456789")
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
+
+
+# --------------------------------------------------------------------------- #
+# Concepts
+# --------------------------------------------------------------------------- #
+
+
+def test_upload_auto_extracts_concepts():
+    client, _ = make_client()
+    course_id = create_course(client)
+
+    assert upload(client, course_id).status_code == 201
+
+    body = client.get(f"/api/courses/{course_id}/concepts").json()
+    assert body["success"] is True
+    names = [item["name"] for item in body["data"]]
+    assert "Cây nhị phân tìm kiếm" in names
+    assert "Sắp xếp nhanh" in names
+    assert all(item["course_id"] == course_id for item in body["data"])
+
+
+def test_generate_tags_questions_with_course_concepts():
+    client, _ = make_client()
+    course_id = create_course(client)
+    upload(client, course_id)
+    concept_ids = {
+        item["concept_id"]
+        for item in client.get(f"/api/courses/{course_id}/concepts").json()["data"]
+    }
+
+    response = client.post(
+        f"/api/courses/{course_id}/questions/generate", json={"count": 1}
+    )
+
+    assert response.status_code == 200
+    question = response.json()["data"]["questions"][0]
+    assert question["concept_ids"]
+    assert set(question["concept_ids"]) <= concept_ids
+
+
+def test_generate_rejects_unknown_concept_ids():
+    client, _ = make_client()
+    course_id = create_course(client)
+
+    response = client.post(
+        f"/api/courses/{course_id}/questions/generate",
+        json={"concept_ids": ["concept_missing"]},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "UNKNOWN_CONCEPT"
+    assert response.json()["error"]["details"]["concept_ids"] == ["concept_missing"]
+
+
+def test_generate_accepts_an_explicit_concept_id():
+    client, _ = make_client()
+    course_id = create_course(client)
+    upload(client, course_id)
+    records = client.get(f"/api/courses/{course_id}/concepts").json()["data"]
+    sorting = next(item for item in records if item["name"] == "Sắp xếp nhanh")
+
+    response = client.post(
+        f"/api/courses/{course_id}/questions/generate",
+        json={"concept_ids": [sorting["concept_id"]]},
+    )
+
+    assert response.status_code == 200
+    question = response.json()["data"]["questions"][0]
+    assert sorting["concept_id"] in question["concept_ids"]
+
+
+def test_update_concept_endpoint_and_error_codes():
+    client, _ = make_client()
+    course_id = create_course(client)
+    upload(client, course_id)
+    first, second = client.get(f"/api/courses/{course_id}/concepts").json()["data"][:2]
+
+    renamed = client.patch(
+        f"/api/concepts/{first['concept_id']}",
+        json={"name": "Cây tìm kiếm nhị phân", "aliases": ["BST"]},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["data"]["name"] == "Cây tìm kiếm nhị phân"
+    assert renamed.json()["data"]["aliases"] == ["BST"]
+    assert renamed.json()["data"]["concept_id"] == first["concept_id"]
+
+    conflict = client.patch(
+        f"/api/concepts/{second['concept_id']}",
+        json={"name": "Cây tìm kiếm nhị phân"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "CONCEPT_CONFLICT"
+
+    missing = client.patch(
+        "/api/concepts/concept_missing", json={"name": "Khái niệm mới"}
+    )
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "CONCEPT_NOT_FOUND"
+
+
+def test_extract_endpoint_requires_a_listable_vector_store():
+    client, _ = make_client()
+    course_id = create_course(client)
+    upload(client, course_id)
+
+    response = client.post(f"/api/courses/{course_id}/concepts/extract")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
 
 
 # --------------------------------------------------------------------------- #

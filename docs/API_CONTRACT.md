@@ -186,7 +186,10 @@ uvicorn backend.app:app --reload --port 8000
 | `POST` | `/api/courses/{course_id}/documents` | multipart `file` | Parse → chunk → embed → upsert; chặn trùng SHA-256 trong cùng môn (409) |
 | `GET` | `/api/courses/{course_id}/documents` | — | Danh sách tài liệu đã lập chỉ mục |
 | `GET` | `/api/courses/{course_id}/search` | `?q=...&top_k=5&keyword_weight=0.25&neighbor_window=0` | Trả `matches` (citation) và `chunks` (đầy đủ); `keyword_weight` trộn điểm vector với trùng khớp từ khóa (bỏ trống = mặc định server, `0` = tắt) |
-| `POST` | `/api/courses/{course_id}/questions/generate` | xem bên dưới | Retrieval → prompt → quality gate → lưu `draft` |
+| `GET` | `/api/courses/{course_id}/concepts` | — | Khái niệm đã trích xuất, sắp theo `importance` giảm dần |
+| `POST` | `/api/courses/{course_id}/concepts/extract` | — | Trích xuất lại từ toàn bộ chunk; cần vector store có `get_chunks`, nếu không trả 503 |
+| `PATCH` | `/api/concepts/{concept_id}` | `{"name": str?, "aliases": [str]?}` | Đổi tên/alias; 404 `CONCEPT_NOT_FOUND`, 409 `CONCEPT_CONFLICT` nếu trùng tên trong môn |
+| `POST` | `/api/courses/{course_id}/questions/generate` | xem bên dưới | Retrieval → prompt → quality gate → gắn `concept_ids` → lưu `draft` |
 | `GET` | `/api/courses/{course_id}/questions` | `?status=draft\|accepted\|rejected` | Lọc theo trạng thái duyệt |
 | `GET` | `/api/questions/{question_id}` | — | Một câu hỏi |
 | `PATCH` | `/api/questions/{question_id}/review` | `{"status": "accepted"\|"rejected"}` | Câu `accepted` bắt buộc có `source_refs` |
@@ -211,7 +214,13 @@ uvicorn backend.app:app --reload --port 8000
 
 - `count` bị chặn ở `MAX_QUESTIONS_PER_REQUEST` (10) của prompt; muốn nhiều hơn
   phải gọi nhiều batch.
-- `query` mặc định là `concept`, sau đó là tên môn học.
+- `query` mặc định là `concept`, sau đó là tên môn học và danh sách khái niệm.
+- `concept_ids` phải thuộc môn học; ID lạ trả `422 UNKNOWN_CONCEPT`. Nếu bỏ
+  trống, server tự chọn tối đa 8 khái niệm quan trọng nhất và truy vấn tài liệu
+  theo từng khái niệm.
+- Sau quality gate, bộ gắn nhãn deterministic gán `concept_ids` cho từng câu
+  (tối đa 2 khái niệm/câu) và bảo đảm khái niệm được yêu cầu có mặt khi tài liệu
+  đủ tín hiệu.
 - `existing_stems` của môn được truyền vào quality gate, nên chạy lại cùng một
   prompt không tạo câu trùng.
 - Response `data`:
@@ -224,19 +233,43 @@ uvicorn backend.app:app --reload --port 8000
   "generation": {
     "provider": "ollama",
     "model": "qwen2.5",
-    "prompt_version": "mcq-v1.1",
+    "prompt_version": "mcq-v1.2",
     "source_count": 5
   }
 }
 ```
 
-### 7.2. Trạng thái lưu trữ
+### 7.2. Quản lý khái niệm
+
+Upload tài liệu tự động trích xuất khái niệm (best-effort, không làm hỏng upload
+nếu trích xuất thất bại). Khái niệm có ID ổn định theo `course_id` + tên đã
+chuẩn hóa, nên upload lại cùng tài liệu không sinh ID mới.
+
+```json
+{
+  "concept_id": "concept_2f8c1a9b7d4e",
+  "course_id": "course_...",
+  "name": "Tìm kiếm nhị phân",
+  "aliases": [],
+  "importance": 0.83,
+  "source_doc_ids": ["doc_..."]
+}
+```
+
+- `POST /concepts/extract` trả `{"concepts": [...], "extracted": 3}` và thay thế
+  danh sách hiện tại bằng kết quả mới.
+- `PATCH /api/concepts/{concept_id}` chỉ đổi `name`/`aliases`; `concept_id`
+  không đổi để câu hỏi cũ vẫn giữ liên kết.
+- Catalog hiện là in-memory (`AppServices.concepts`); interface đã tách để thay
+  bằng repository SQL ở bước persistence.
+
+### 7.3. Trạng thái lưu trữ
 
 `CourseCatalog` và `InMemoryQuestionBank` là implementation tham chiếu, chưa
 phải database. `create_app(services=...)` nhận repository thay thế, nên khi nhóm
 chốt SQLite/PostgreSQL chỉ cần viết lớp mới cùng interface thay vì sửa route.
 
-### 7.3. Kiểm tra đầu vào thích ứng và hồ sơ năng lực
+### 7.4. Kiểm tra đầu vào thích ứng và hồ sơ năng lực
 
 Dịch vụ nằm ở `backend/learning.py`. Đây là bài kiểm tra **thích ứng**, không
 phải danh sách câu hỏi dễ → khó cố định:

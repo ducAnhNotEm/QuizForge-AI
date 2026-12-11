@@ -31,8 +31,9 @@ from backend.schemas import (
     RetrievedChunk,
 )
 
-PROMPT_VERSION = "mcq-v1.1"
+PROMPT_VERSION = "mcq-v1.2"
 MAX_MISCONCEPTIONS = 5
+MAX_PROMPT_CONCEPTS = 8
 
 _LANGUAGES = {"vi": "tiếng Việt", "en": "English"}
 
@@ -226,6 +227,7 @@ def _build_user_prompt(
     difficulty: DifficultyLevel,
     count: int,
     concept: Optional[str],
+    concepts: Sequence[str],
     misconceptions: Sequence[str],
     language: str,
 ) -> str:
@@ -237,6 +239,12 @@ def _build_user_prompt(
     ]
     if concept:
         lines.append(f"- Khái niệm trọng tâm: {concept}")
+    if concepts:
+        lines.append(
+            "- Các khái niệm cần bao phủ (mỗi câu tập trung vào một khái niệm, "
+            "không bịa khái niệm ngoài tài liệu):"
+        )
+        lines += [f"  + {item}" for item in concepts]
     lines += [
         f"- Số câu hỏi cần sinh: {count}",
         f"- Mức nhận thức Bloom ({bloom.value}): {BLOOM_GUIDANCE[bloom]}",
@@ -262,6 +270,7 @@ def build_mcq_prompt(
     difficulty: Union[DifficultyLevel, str],
     count: int = 1,
     concept: Optional[str] = None,
+    concepts: Optional[Sequence[str]] = None,
     misconceptions: Optional[Sequence[str]] = None,
     language: str = "vi",
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
@@ -291,6 +300,15 @@ def build_mcq_prompt(
     if not course:
         raise PromptContextError(CODE_INVALID_ARGUMENT, "course_name cannot be empty")
     concept_clean = clean_single_line(concept, 200) if concept else None
+    concepts_clean: list[str] = []
+    seen_concepts: set[str] = set()
+    for item in concepts or []:
+        cleaned = clean_single_line(item, 200)
+        key = cleaned.casefold()
+        if cleaned and key not in seen_concepts:
+            seen_concepts.add(key)
+            concepts_clean.append(cleaned)
+    concepts_clean = concepts_clean[:MAX_PROMPT_CONCEPTS]
     misc_clean = [
         m for m in (clean_single_line(x, 200) for x in (misconceptions or [])) if m
     ][:MAX_MISCONCEPTIONS]
@@ -302,7 +320,15 @@ def build_mcq_prompt(
     )
 
     user_prompt = _build_user_prompt(
-        assembled.text, course, bloom, diff, count, concept_clean, misc_clean, language
+        assembled.text,
+        course,
+        bloom,
+        diff,
+        count,
+        concept_clean,
+        concepts_clean,
+        misc_clean,
+        language,
     )
     return PromptPayload(
         messages=[

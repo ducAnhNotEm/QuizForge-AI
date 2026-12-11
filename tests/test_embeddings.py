@@ -5,6 +5,7 @@ import pytest
 
 from backend.embeddings import (
     EmbeddingError,
+    GeminiEmbeddingProvider,
     OllamaEmbeddingProvider,
     create_embedding_provider,
 )
@@ -92,6 +93,91 @@ def test_bad_env_number_names_the_variable(monkeypatch):
 def test_env_prefix_override(monkeypatch):
     monkeypatch.setenv("QUIZFORGE_EMBEDDING_QUERY_PREFIX", "")
     assert create_embedding_provider().resolved_query_prefix == ""
+
+
+# --------------------------------------------------------------------------- #
+# Gemini retry/backoff
+# --------------------------------------------------------------------------- #
+
+
+def gemini_provider(handler, **kwargs):
+    return GeminiEmbeddingProvider(
+        api_key="test-key",
+        transport=httpx.MockTransport(handler),
+        backoff_base_seconds=0.0,
+        **kwargs,
+    )
+
+
+def test_gemini_retries_429_then_succeeds():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        if len(calls) < 3:
+            return httpx.Response(429, text="quota")
+        return httpx.Response(200, json={"embeddings": [{"values": [0.25, 0.5]}]})
+
+    provider = gemini_provider(handler)
+
+    assert provider.embed_documents(["một đoạn"]) == [[0.25, 0.5]]
+    assert len(calls) == 3
+
+
+def test_gemini_gives_up_after_max_retries():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(503, text="down")
+
+    provider = gemini_provider(handler, max_retries=2)
+
+    with pytest.raises(EmbeddingError, match="Gemini embedding failed"):
+        provider.embed_documents(["x"])
+    assert len(calls) == 3
+
+
+def test_gemini_does_not_retry_client_errors():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(400, text="bad request")
+
+    provider = gemini_provider(handler, max_retries=3)
+
+    with pytest.raises(EmbeddingError):
+        provider.embed_documents(["x"])
+    assert len(calls) == 1
+
+
+def test_gemini_query_retries_429():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, text="quota")
+        return httpx.Response(200, json={"embedding": {"values": [0.1, 0.3]}})
+
+    provider = gemini_provider(handler)
+
+    assert provider.embed_query("câu hỏi") == [0.1, 0.3]
+    assert len(calls) == 2
+
+
+def test_gemini_retry_settings_come_from_env(monkeypatch):
+    monkeypatch.setenv("QUIZFORGE_EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("QUIZFORGE_EMBEDDING_MAX_RETRIES", "5")
+    monkeypatch.setenv("QUIZFORGE_EMBEDDING_BACKOFF_SECONDS", "0.5")
+
+    provider = create_embedding_provider()
+
+    assert isinstance(provider, GeminiEmbeddingProvider)
+    assert provider.max_retries == 5
+    assert provider.backoff_base_seconds == 0.5
 
 
 # --------------------------------------------------------------------------- #
