@@ -10,6 +10,12 @@ import {
   saveCustomTopics,
 } from "@/lib/telemetry";
 import {
+  countBatchShortfall,
+  mergeQuestionBatch,
+  replaceQuestionInList,
+  usableQuestions,
+} from "@/lib/generationBatch";
+import {
   BLOOM_META,
   type Course,
   type DiagnosticSession,
@@ -35,6 +41,8 @@ import {
 import { QuestionBankView } from "@/components/QuestionBankView";
 import { QuizAndCitationView } from "@/components/QuizAndCitationView";
 import { WorkspaceView } from "@/components/WorkspaceView";
+
+type GenerationSettings = Omit<GenerateQuestionsRequest, "count">;
 
 export default function HomePage() {
   const [activeTab, setActiveTab] = useState<AppTab>("workspace");
@@ -63,6 +71,12 @@ export default function HomePage() {
     useState<GenerateQuestionsResponse | null>(null);
   const [generationError, setGenerationError] =
     useState<QuizForgeApiError | null>(null);
+  // The batch the learner just generated. Practice started from the result
+  // card/preview must use exactly this set, not the whole (mixed) bank.
+  const [generationBatch, setGenerationBatch] = useState<TargetMCQuestion[]>([]);
+  const [generationTarget, setGenerationTarget] = useState(0);
+  const [generationSettings, setGenerationSettings] =
+    useState<GenerationSettings | null>(null);
 
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<QuizForgeApiError | null>(null);
@@ -160,6 +174,9 @@ export default function HomePage() {
     setCustomTopics(loadCustomTopics(selectedCourseId));
     setSearchResult(null);
     setGenerationResult(null);
+    setGenerationBatch([]);
+    setGenerationTarget(0);
+    setGenerationSettings(null);
     setUploadError(null);
     setUploadSuccess(null);
     setDiagnosticSession(null);
@@ -241,9 +258,13 @@ export default function HomePage() {
     setGenerating(true);
     setGenerationError(null);
     setGenerationResult(null);
+    const { count: requestedCount, ...settings } = req;
     try {
       const res = await api.generateQuestions(selectedCourseId, req);
       setGenerationResult(res);
+      setGenerationBatch(res.questions);
+      setGenerationTarget(requestedCount);
+      setGenerationSettings(settings);
       const [qs, h] = await Promise.all([
         api.listQuestions(selectedCourseId),
         api.getHealth(),
@@ -265,6 +286,40 @@ export default function HomePage() {
     }
   };
 
+  const handleRefillGeneration = async () => {
+    if (!selectedCourseId || !generationSettings) return;
+    const missing = countBatchShortfall(generationTarget, generationBatch);
+    if (missing <= 0) return;
+    setGenerating(true);
+    setGenerationError(null);
+    try {
+      const res = await api.generateQuestions(selectedCourseId, {
+        ...generationSettings,
+        count: missing,
+      });
+      setGenerationResult(res);
+      setGenerationBatch((prev) => mergeQuestionBatch(prev, res.questions));
+      const [qs, h] = await Promise.all([
+        api.listQuestions(selectedCourseId),
+        api.getHealth(),
+      ]);
+      setQuestions(qs);
+      setHealth(h);
+    } catch (err) {
+      setGenerationError(
+        err instanceof QuizForgeApiError
+          ? err
+          : new QuizForgeApiError(
+              500,
+              "GENERATION_ERROR",
+              "Không thể sinh bù câu hỏi."
+            )
+      );
+    } finally {
+      setGenerating(false);
+    }
+  };
+
   const handleReviewQuestion = async (
     questionId: string,
     status: "accepted" | "rejected"
@@ -273,16 +328,13 @@ export default function HomePage() {
     setReviewError(null);
     try {
       const updated = await api.reviewQuestion(questionId, status);
-      setQuestions((prev) =>
-        prev.map((item) => (item.id === updated.id ? updated : item))
-      );
+      setQuestions((prev) => replaceQuestionInList(prev, updated));
+      setGenerationBatch((prev) => replaceQuestionInList(prev, updated));
       setPracticeSession((prev) =>
         prev
           ? {
               ...prev,
-              questions: prev.questions.map((item) =>
-                item.id === updated.id ? updated : item
-              ),
+              questions: replaceQuestionInList(prev.questions, updated),
             }
           : null
       );
@@ -306,8 +358,12 @@ export default function HomePage() {
     mode: PracticeMode,
     inspectOnly = false
   ) => {
-    if (subset.length === 0) return;
-    let ordered = [...subset];
+    // Rejected questions stay visible in the bank for review, but they must
+    // never be mixed into a practice session. Inspect-only is the exception:
+    // it is how a reviewer opens a rejected question's evidence.
+    const playable = inspectOnly ? subset : usableQuestions(subset);
+    if (playable.length === 0) return;
+    let ordered = [...playable];
     if (mode === "remedial") {
       ordered.sort(
         (a, b) =>
@@ -322,7 +378,7 @@ export default function HomePage() {
     setDiagnosticStarting(true);
     setDiagnosticError(null);
     try {
-      let pool = await api.listQuestions(selectedCourseId);
+      let pool = usableQuestions(await api.listQuestions(selectedCourseId));
 
       // The entry test is the first thing a learner should be able to do after
       // uploading. When the bank is still too small, generate a short pool
@@ -333,21 +389,21 @@ export default function HomePage() {
       while (pool.length < 4 && rounds < 3) {
         rounds += 1;
         const count = Math.min(10, Math.max(4, 6 - pool.length));
-        const generated = await api.generateQuestions(selectedCourseId, {
+        await api.generateQuestions(selectedCourseId, {
           count,
           bloom_level: "understand",
           difficulty: "medium",
           language: "vi",
         });
-        setGenerationResult(generated);
         const [freshQuestions, freshHealth] = await Promise.all([
           api.listQuestions(selectedCourseId),
           api.getHealth(),
         ]);
         setQuestions(freshQuestions);
         setHealth(freshHealth);
-        if (freshQuestions.length <= pool.length) break;
-        pool = freshQuestions;
+        const freshPool = usableQuestions(freshQuestions);
+        if (freshPool.length <= pool.length) break;
+        pool = freshPool;
       }
 
       if (pool.length < 4) {
@@ -413,12 +469,9 @@ export default function HomePage() {
 
   const handlePracticeRecommendation = (recommendation: Recommendation) => {
     const wanted = new Set(recommendation.question_ids);
-    const subset = questions.filter((question) => wanted.has(question.id));
-    handleStartPractice(
-      subset.length > 0 ? subset : questions,
-      "adaptive",
-      false
-    );
+    const pool = usableQuestions(questions);
+    const subset = pool.filter((question) => wanted.has(question.id));
+    handleStartPractice(subset.length > 0 ? subset : pool, "adaptive", false);
   };
 
   const handleRecordAttempt = (attempt: LocalAttemptRecord) => {
@@ -474,6 +527,7 @@ export default function HomePage() {
 
   const draftCount = questions.filter((q) => q.status === "draft").length;
   const acceptedCount = questions.filter((q) => q.status === "accepted").length;
+  const practicePool = usableQuestions(questions);
 
   return (
     <>
@@ -496,7 +550,7 @@ export default function HomePage() {
           void handleSearch(searchQuery);
         }}
         onStartQuickPractice={() =>
-          handleStartPractice(questions, "adaptive", false)
+          handleStartPractice(practicePool, "adaptive", false)
         }
       >
         {activeTab === "workspace" && (
@@ -505,6 +559,9 @@ export default function HomePage() {
             health={health}
             documents={documents}
             questions={questions}
+            practicePool={practicePool}
+            generationBatch={generationBatch}
+            generationTarget={generationTarget}
             customTopics={customTopics}
             onAddCustomTopic={handleAddCustomTopic}
             onRemoveCustomTopic={handleRemoveCustomTopic}
@@ -523,9 +580,13 @@ export default function HomePage() {
             generating={generating}
             generationResult={generationResult}
             generationError={generationError}
+            onRefillGeneration={handleRefillGeneration}
             onGoToBank={() => setActiveTab("bank")}
             onStartPractice={(mode) =>
-              handleStartPractice(questions, mode, false)
+              handleStartPractice(practicePool, mode, false)
+            }
+            onStartBatchPractice={(mode) =>
+              handleStartPractice(generationBatch, mode, false)
             }
             onStartDiagnostic={handleStartDiagnostic}
             onReviewQuestion={handleReviewQuestion}
@@ -538,7 +599,7 @@ export default function HomePage() {
             course={selectedCourse}
             profile={profile}
             session={diagnosticSession}
-            availableQuestions={questions.length}
+            availableQuestions={practicePool.length}
             starting={diagnosticStarting}
             submitting={diagnosticSubmitting}
             profileLoading={profileLoading}
@@ -574,7 +635,7 @@ export default function HomePage() {
             attempts={attempts}
             profile={profile}
             onPracticeWeakest={() =>
-              handleStartPractice(questions, "remedial", false)
+              handleStartPractice(practicePool, "remedial", false)
             }
             onClearHistory={handleClearHistory}
           />

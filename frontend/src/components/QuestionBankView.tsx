@@ -80,6 +80,13 @@ export function QuestionBankView({
     });
   }, [questions, statusFilter, textFilter]);
 
+  // Rejected questions remain reviewable in the bank, but they are not part
+  // of a practice list.
+  const practiceable = useMemo(
+    () => filtered.filter((q) => q.status !== "rejected"),
+    [filtered]
+  );
+
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
@@ -106,12 +113,17 @@ export function QuestionBankView({
 
         <button
           type="button"
-          disabled={filtered.length === 0}
-          onClick={() => onPracticeQuestions(filtered)}
+          disabled={practiceable.length === 0}
+          onClick={() => onPracticeQuestions(practiceable)}
+          title={
+            practiceable.length < filtered.length
+              ? "Câu đã loại không được đưa vào phiên luyện tập"
+              : undefined
+          }
           className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-on-primary shadow-sm hover:bg-primary-container disabled:opacity-45 transition-colors cursor-pointer"
         >
           <Play className="h-4 w-4" />
-          <span>Luyện tập danh sách này ({filtered.length})</span>
+          <span>Luyện tập danh sách này ({practiceable.length})</span>
         </button>
       </div>
 
