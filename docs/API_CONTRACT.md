@@ -233,7 +233,7 @@ uvicorn backend.app:app --reload --port 8000
   "generation": {
     "provider": "ollama",
     "model": "qwen2.5",
-    "prompt_version": "mcq-v1.2",
+    "prompt_version": "mcq-v1.3",
     "source_count": 5
   }
 }

@@ -33,7 +33,10 @@ from backend.schemas import (
     questgen_to_target_schema,
 )
 
-MAX_EVIDENCE_QUOTE_CHARS = 300
+# Vietnamese slide paragraphs often run 300-500 characters. A 300-character
+# cap rejected grounded questions solely because DeepSeek copied a whole
+# paragraph verbatim; 600 still keeps the evidence compact for the UI.
+MAX_EVIDENCE_QUOTE_CHARS = 600
 _MARKDOWN_FENCE = re.compile(r"^\s*```(?:json)?\s*", re.IGNORECASE)
 _TRAILING_FENCE = re.compile(r"\s*```\s*$")
 

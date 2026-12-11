@@ -112,9 +112,16 @@ def test_evidence_quote_must_come_from_cited_source():
 
 
 def test_evidence_quote_has_a_length_limit():
-    result = validate(payload(valid_question(evidence_quote="x" * 301)))
+    result = validate(payload(valid_question(evidence_quote="x" * 601)))
     assert result.accepted_count == 0
     assert "exceeds" in result.rejected[0].reason
+
+
+def test_evidence_quote_of_500_chars_is_not_rejected_for_length():
+    result = validate(payload(valid_question(evidence_quote="x" * 500)))
+    assert result.accepted_count == 0
+    assert "exceeds" not in result.rejected[0].reason
+    assert "not found" in result.rejected[0].reason
 
 
 def test_unknown_source_id_is_rejected():
