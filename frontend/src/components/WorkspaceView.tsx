@@ -43,12 +43,22 @@ import {
   type TargetMCQuestion,
 } from "@/lib/types";
 import type { QuizForgeApiError } from "@/lib/api";
+import {
+  countBatchShortfall,
+  usableQuestions,
+} from "@/lib/generationBatch";
 
 interface WorkspaceViewProps {
   course: Course | null;
   health: HealthData | null;
   documents: DocumentRecord[];
   questions: TargetMCQuestion[];
+  /** Questions that may enter a practice session (rejected ones excluded). */
+  practicePool: TargetMCQuestion[];
+  /** Accepted questions returned by the generation the learner just ran. */
+  generationBatch: TargetMCQuestion[];
+  /** How many questions the learner asked for in that generation. */
+  generationTarget: number;
   customTopics: string[];
   onAddCustomTopic: (topic: string) => void;
   onRemoveCustomTopic: (topic: string) => void;
@@ -67,8 +77,10 @@ interface WorkspaceViewProps {
   generating: boolean;
   generationResult: GenerateQuestionsResponse | null;
   generationError: QuizForgeApiError | null;
+  onRefillGeneration: () => Promise<void>;
   onGoToBank: () => void;
   onStartPractice: (mode: PracticeMode) => void;
+  onStartBatchPractice: (mode: PracticeMode) => void;
   onStartDiagnostic: () => void;
   onReviewQuestion?: (questionId: string, status: "accepted" | "rejected") => Promise<void>;
   reviewingId?: string | null;
@@ -90,6 +102,9 @@ export function WorkspaceView({
   health,
   documents,
   questions,
+  practicePool,
+  generationBatch,
+  generationTarget,
   customTopics,
   onAddCustomTopic,
   onRemoveCustomTopic,
@@ -108,8 +123,10 @@ export function WorkspaceView({
   generating,
   generationResult,
   generationError,
+  onRefillGeneration,
   onGoToBank,
   onStartPractice,
+  onStartBatchPractice,
   onStartDiagnostic,
   onReviewQuestion,
   reviewingId,
@@ -263,6 +280,19 @@ export function WorkspaceView({
   const acceptedQuestionsCount = questions.filter(
     (q) => q.status === "accepted"
   ).length;
+  const rejectedQuestionsCount = questions.filter(
+    (q) => q.status === "rejected"
+  ).length;
+  const usableBatch = usableQuestions(generationBatch);
+  const batchShortfall = countBatchShortfall(generationTarget, generationBatch);
+  const usingGeneratedBatch = generationBatch.length > 0;
+  // After a reload there is no in-memory batch, so fall back to the usable
+  // bank instead of showing an empty preview.
+  const previewQuestions = usableQuestions(
+    usingGeneratedBatch ? generationBatch : questions
+  );
+  const requestedLabel =
+    generationTarget > 0 ? generationTarget : generationBatch.length;
 
   return (
     <div className="space-y-6">
@@ -851,18 +881,32 @@ export function WorkspaceView({
 
             {generationResult && (
               <div className="rounded-xl bg-secondary-container/40 p-3.5 text-xs space-y-2">
-                <div className="flex items-center justify-between font-bold text-on-secondary-container">
+                <div className="flex flex-wrap items-center justify-between gap-1 font-bold text-on-secondary-container">
                   <span>
-                    Đã tạo {generationResult.questions.length} câu (Draft)
+                    Yêu cầu {requestedLabel} — nhận {usableBatch.length}
+                    {batchShortfall > 0 ? (
+                      <span className="text-error"> — thiếu {batchShortfall}</span>
+                    ) : (
+                      <span className="text-emerald-700"> — đủ</span>
+                    )}
                   </span>
-                  <span>
+                  <span className="font-medium">
                     {generationResult.generation.provider} /{" "}
                     {generationResult.generation.model}
                   </span>
                 </div>
+                {batchShortfall > 0 && (
+                  <p className="text-[11px] text-on-surface-variant">
+                    Bộ hiện tại còn thiếu {batchShortfall} câu so với yêu cầu.
+                    {generationResult.rejected.length > 0
+                      ? ` Quality Gate đã loại ${generationResult.rejected.length} câu ở lần sinh gần nhất.`
+                      : ""}{" "}
+                    Bấm &quot;Sinh bù&quot; để yêu cầu đúng số câu còn thiếu.
+                  </p>
+                )}
                 {generationResult.rejected.length > 0 && (
                   <p className="text-[11px] text-on-surface-variant">
-                    Quality Gate lọc bỏ {generationResult.rejected.length} câu:{" "}
+                    Lý do lần gần nhất:{" "}
                     {generationResult.rejected
                       .map((r) => `#${r.index + 1} (${r.reason})`)
                       .join(", ")}
@@ -873,7 +917,17 @@ export function WorkspaceView({
                     Ghi chú từ chối: {generationResult.refusal_reason}
                   </p>
                 )}
-                <div className="flex gap-2 pt-1">
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {batchShortfall > 0 && (
+                    <button
+                      type="button"
+                      disabled={generating}
+                      onClick={() => void onRefillGeneration()}
+                      className="flex-1 rounded-lg bg-primary py-1.5 font-semibold text-on-primary shadow-xs hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                    >
+                      {generating ? "Đang sinh bù..." : `Sinh bù ${batchShortfall} câu`}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onGoToBank}
@@ -881,13 +935,13 @@ export function WorkspaceView({
                   >
                     Mở Kho kiểm duyệt
                   </button>
-                  {generationResult.questions.length > 0 && (
+                  {usableBatch.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => onStartPractice(practiceMode)}
+                      onClick={() => onStartBatchPractice(practiceMode)}
                       className="flex-1 rounded-lg bg-secondary py-1.5 font-semibold text-on-secondary shadow-xs hover:opacity-90 cursor-pointer"
                     >
-                      Làm thử ngay
+                      Làm thử ngay ({usableBatch.length})
                     </button>
                   )}
                 </div>
@@ -905,7 +959,8 @@ export function WorkspaceView({
                 </span>
               </div>
               <span className="rounded-full bg-surface-container px-2 py-0.5 text-[10px] font-medium text-outline">
-                {acceptedQuestionsCount} đã duyệt · {draftQuestionsCount} nháp
+                {acceptedQuestionsCount} đã duyệt · {draftQuestionsCount} nháp ·{" "}
+                {rejectedQuestionsCount} đã loại
               </span>
             </div>
 
@@ -962,12 +1017,24 @@ export function WorkspaceView({
 
             <button
               type="button"
-              disabled={questions.length === 0}
-              onClick={() => onStartPractice(practiceMode)}
+              disabled={
+                (usingGeneratedBatch
+                  ? usableBatch.length
+                  : practicePool.length) === 0
+              }
+              onClick={() =>
+                usingGeneratedBatch
+                  ? onStartBatchPractice(practiceMode)
+                  : onStartPractice(practiceMode)
+              }
               className="flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-surface-container-highest text-xs font-bold text-primary hover:bg-primary hover:text-on-primary disabled:opacity-45 transition-colors cursor-pointer"
             >
               <Play className="h-3.5 w-3.5" />
-              <span>Bắt đầu phiên luyện tập ({questions.length} câu)</span>
+              <span>
+                {usingGeneratedBatch
+                  ? `Luyện tập bộ vừa sinh (${usableBatch.length} câu)`
+                  : `Bắt đầu phiên luyện tập (${practicePool.length} câu)`}
+              </span>
             </button>
           </div>
         </aside>
@@ -980,23 +1047,32 @@ export function WorkspaceView({
             <div className="flex items-center gap-2">
               <Sparkles className="h-5 w-5 text-primary" />
               <h2 className="text-lg font-bold text-on-surface">
-                Đề trắc nghiệm sinh từ tài liệu ({questions.length} câu)
+                {usingGeneratedBatch
+                  ? "Bộ câu hỏi vừa sinh"
+                  : "Đề trắc nghiệm sinh từ tài liệu"}{" "}
+                ({previewQuestions.length} câu)
               </h2>
             </div>
             <p className="mt-0.5 text-xs text-on-surface-variant">
-              Các câu hỏi được Gemini 3.5 Flash-Lite tạo ra, kèm trích dẫn trang tài liệu gốc và phân tích bẫy sai cho từng phương án.
+              {usingGeneratedBatch
+                ? "Chỉ gồm các câu của lần sinh hiện tại, không trộn với câu cũ trong ngân hàng."
+                : "Các câu hỏi do LLM cấu hình trên backend tạo ra, kèm trích dẫn trang tài liệu gốc và phân tích bẫy sai cho từng phương án."}
             </p>
           </div>
 
           <div className="flex items-center gap-2">
-            {questions.length > 0 && (
+            {previewQuestions.length > 0 && (
               <button
                 type="button"
-                onClick={() => onStartPractice(practiceMode)}
+                onClick={() =>
+                  usingGeneratedBatch
+                    ? onStartBatchPractice(practiceMode)
+                    : onStartPractice(practiceMode)
+                }
                 className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-on-primary shadow-xs hover:opacity-95 transition-all cursor-pointer"
               >
                 <Play className="h-3.5 w-3.5" />
-                <span>Bắt đầu thi thử ({questions.length} câu)</span>
+                <span>Bắt đầu thi thử ({previewQuestions.length} câu)</span>
               </button>
             )}
             <button
@@ -1020,7 +1096,7 @@ export function WorkspaceView({
                   Hệ thống đang xử lý và sinh câu hỏi trắc nghiệm...
                 </p>
                 <p className="text-xs text-on-surface-variant">
-                  Áp dụng mô hình Gemini 3.5 Flash-Lite kết hợp kiểm định chất lượng Quality Gate
+                  Áp dụng mô hình LLM cấu hình trên backend kết hợp kiểm định chất lượng Quality Gate
                 </p>
               </div>
             </div>
@@ -1042,22 +1118,26 @@ export function WorkspaceView({
         )}
 
         {/* Empty State when no questions generated yet */}
-        {!generating && questions.length === 0 && (
+        {!generating && previewQuestions.length === 0 && (
           <div className="rounded-2xl border border-dashed border-outline-variant/60 bg-surface-container-low/40 p-8 text-center space-y-3">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-surface-container-high text-outline">
               <HelpCircle className="h-6 w-6" />
             </div>
             <div>
               <p className="font-bold text-sm text-on-surface">
-                Chưa có câu hỏi nào trong học phần này
+                {usingGeneratedBatch
+                  ? "Bộ vừa sinh không còn câu dùng được"
+                  : "Chưa có câu hỏi nào trong học phần này"}
               </p>
               <p className="mt-1 text-xs text-on-surface-variant max-w-md mx-auto">
-                {documents.length === 0
-                  ? "Hãy tải lên file bài giảng slide PDF hoặc tài liệu Word ở khung trên để bắt đầu sinh câu hỏi."
-                  : "Bấm nút \"Sinh câu hỏi trắc nghiệm\" ở khung bên phải để tạo bộ câu hỏi đầu tiên."}
+                {usingGeneratedBatch
+                  ? "Tất cả câu của lần sinh này đã bị loại. Mở Kho kiểm duyệt để duyệt lại, hoặc bấm \"Sinh bù\" ở khung bên phải."
+                  : documents.length === 0
+                    ? "Hãy tải lên file bài giảng slide PDF hoặc tài liệu Word ở khung trên để bắt đầu sinh câu hỏi."
+                    : "Bấm nút \"Sinh câu hỏi trắc nghiệm\" ở khung bên phải để tạo bộ câu hỏi đầu tiên."}
               </p>
             </div>
-            {documents.length > 0 && (
+            {documents.length > 0 && !usingGeneratedBatch && (
               <button
                 type="button"
                 onClick={() => {
@@ -1078,9 +1158,9 @@ export function WorkspaceView({
         )}
 
         {/* Question Cards List */}
-        {questions.length > 0 && (
+        {previewQuestions.length > 0 && (
           <div className="space-y-4">
-            {questions.map((q, idx) => {
+            {previewQuestions.map((q, idx) => {
               const selectedOptionId = userAnswers[q.id];
               const isAnswered = Boolean(selectedOptionId);
               const isCorrect = selectedOptionId === q.correct_option_id;
