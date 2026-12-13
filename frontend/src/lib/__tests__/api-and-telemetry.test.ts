@@ -262,3 +262,35 @@ test("computeMasteryOverview aggregates Bloom tiers and weakest topics accuratel
   assert.equal(c1.weakestTopic?.topic, "CAP.pdf");
   assert.equal(c1.weakestTopic?.status, "needs_review");
 });
+
+test("deleteDocument calls the DELETE endpoint and exposes vector cleanup state", async () => {
+  const calls: Array<{ url: string; method: string }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), method: init?.method ?? "GET" });
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: {
+          doc_id: "doc_1",
+          course_id: "course_1",
+          file_name: "lesson.pdf",
+          sha256: "abc",
+          page_count: 2,
+          chunk_count: 9,
+          created_at: "2026-12-11T10:00:00Z",
+          vectors_deleted: true,
+        },
+        message: "Đã xóa tài liệu",
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const client = createQuizForgeClient(mockFetch);
+  const result = await client.deleteDocument("course_1", "doc_1");
+
+  assert.equal(result.vectors_deleted, true);
+  assert.deepEqual(calls, [
+    { url: "/api/courses/course_1/documents/doc_1", method: "DELETE" },
+  ]);
+});

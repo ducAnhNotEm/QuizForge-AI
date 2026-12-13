@@ -2,47 +2,24 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import { api, QuizForgeApiError } from "@/lib/api";
+import { getOrCreateLearnerId } from "@/lib/telemetry";
 import {
-  getOrCreateLearnerId,
-  loadAttempts,
-  loadCustomTopics,
-  saveAttempts,
-  saveCustomTopics,
-} from "@/lib/telemetry";
-import {
-  countBatchShortfall,
-  mergeQuestionBatch,
-  replaceQuestionInList,
-  usableQuestions,
-} from "@/lib/generationBatch";
-import {
-  BLOOM_META,
   type Course,
+  type DiagnosticResult,
   type DiagnosticSession,
   type DocumentRecord,
-  type GenerateQuestionsRequest,
-  type GenerateQuestionsResponse,
+  type ExamBlueprintItem,
+  type ExamCoverage,
   type HealthData,
   type LearnerProfile,
-  type LocalAttemptRecord,
   type OptionId,
-  type PracticeMode,
-  type Recommendation,
-  type RetrievalResult,
   type TargetMCQuestion,
 } from "@/lib/types";
 import { AppShell, type AppTab } from "@/components/AppShell";
 import { CreateCourseModal } from "@/components/CreateCourseModal";
-import { DiagnosticView } from "@/components/DiagnosticView";
-import {
-  HistoryView,
-  MasteryView,
-} from "@/components/MasteryAndHistoryViews";
-import { QuestionBankView } from "@/components/QuestionBankView";
-import { QuizAndCitationView } from "@/components/QuizAndCitationView";
+import { ExamView } from "@/components/ExamView";
+import { ResultsView } from "@/components/ResultsView";
 import { WorkspaceView } from "@/components/WorkspaceView";
-
-type GenerationSettings = Omit<GenerateQuestionsRequest, "count">;
 
 export default function HomePage() {
   const [activeTab, setActiveTab] = useState<AppTab>("workspace");
@@ -55,55 +32,25 @@ export default function HomePage() {
 
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [questions, setQuestions] = useState<TargetMCQuestion[]>([]);
-  const [loadingQuestions, setLoadingQuestions] = useState(false);
 
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<QuizForgeApiError | null>(null);
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searching, setSearching] = useState(false);
-  const [searchResult, setSearchResult] = useState<RetrievalResult | null>(null);
-  const [searchError, setSearchError] = useState<QuizForgeApiError | null>(null);
-
-  const [generating, setGenerating] = useState(false);
-  const [generationResult, setGenerationResult] =
-    useState<GenerateQuestionsResponse | null>(null);
-  const [generationError, setGenerationError] =
-    useState<QuizForgeApiError | null>(null);
-  // The batch the learner just generated. Practice started from the result
-  // card/preview must use exactly this set, not the whole (mixed) bank.
-  const [generationBatch, setGenerationBatch] = useState<TargetMCQuestion[]>([]);
-  const [generationTarget, setGenerationTarget] = useState(0);
-  const [generationSettings, setGenerationSettings] =
-    useState<GenerationSettings | null>(null);
-
-  const [reviewingId, setReviewingId] = useState<string | null>(null);
-  const [reviewError, setReviewError] = useState<QuizForgeApiError | null>(null);
-
-  const [customTopics, setCustomTopics] = useState<string[]>([]);
-  const [attempts, setAttempts] = useState<LocalAttemptRecord[]>([]);
-
-  // Backend learner profile + adaptive diagnostic session
   const [learnerId, setLearnerId] = useState("local-learner");
   const [profile, setProfile] = useState<LearnerProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
-  const [diagnosticSession, setDiagnosticSession] =
-    useState<DiagnosticSession | null>(null);
-  const [diagnosticStarting, setDiagnosticStarting] = useState(false);
-  const [diagnosticSubmitting, setDiagnosticSubmitting] = useState(false);
-  const [diagnosticError, setDiagnosticError] =
-    useState<QuizForgeApiError | null>(null);
 
-  // Active Practice / Citation Split-Screen session
-  const [practiceSession, setPracticeSession] = useState<{
-    questions: TargetMCQuestion[];
-    mode: PracticeMode;
-    inspectOnly: boolean;
-  } | null>(null);
+  const [examSession, setExamSession] = useState<DiagnosticSession | null>(null);
+  const [examStarting, setExamStarting] = useState(false);
+  const [examSubmitting, setExamSubmitting] = useState(false);
+  const [examError, setExamError] = useState<QuizForgeApiError | null>(null);
+  const [examCoverage, setExamCoverage] = useState<ExamCoverage | null>(null);
+  const [examBlueprint, setExamBlueprint] = useState<ExamBlueprintItem[]>([]);
+  const [examResult, setExamResult] = useState<DiagnosticResult | null>(null);
 
   const refreshCourseData = useCallback(async (courseId: string) => {
-    setLoadingQuestions(true);
     try {
       const [docs, qs] = await Promise.all([
         api.listDocuments(courseId),
@@ -114,8 +61,6 @@ export default function HomePage() {
     } catch {
       setDocuments([]);
       setQuestions([]);
-    } finally {
-      setLoadingQuestions(false);
     }
   }, []);
 
@@ -142,7 +87,7 @@ export default function HomePage() {
       setCourses(cs);
       if (cs.length > 0) {
         setSelectedCourseId((prev) =>
-          prev && cs.some((c) => c.id === prev) ? prev : cs[0].id
+          prev && cs.some((course) => course.id === prev) ? prev : cs[0].id
         );
       }
     } catch (err) {
@@ -156,7 +101,6 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    setAttempts(loadAttempts());
     setLearnerId(getOrCreateLearnerId());
     void bootstrap();
   }, [bootstrap]);
@@ -165,28 +109,27 @@ export default function HomePage() {
     if (!selectedCourseId) {
       setDocuments([]);
       setQuestions([]);
-      setCustomTopics([]);
       setProfile(null);
-      setDiagnosticSession(null);
-      setDiagnosticError(null);
+      setExamSession(null);
+      setExamResult(null);
+      setExamError(null);
+      setExamCoverage(null);
+      setExamBlueprint([]);
       return;
     }
-    setCustomTopics(loadCustomTopics(selectedCourseId));
-    setSearchResult(null);
-    setGenerationResult(null);
-    setGenerationBatch([]);
-    setGenerationTarget(0);
-    setGenerationSettings(null);
+    setExamSession(null);
+    setExamResult(null);
+    setExamError(null);
+    setExamCoverage(null);
+    setExamBlueprint([]);
     setUploadError(null);
     setUploadSuccess(null);
-    setDiagnosticSession(null);
-    setDiagnosticError(null);
     void refreshCourseData(selectedCourseId);
     void refreshProfile(selectedCourseId, learnerId);
   }, [selectedCourseId, learnerId, refreshCourseData, refreshProfile]);
 
   const selectedCourse =
-    courses.find((c) => c.id === selectedCourseId) || null;
+    courses.find((course) => course.id === selectedCourseId) || null;
 
   const handleCreateCourse = async (name: string, description: string) => {
     const created = await api.createCourse(name, description);
@@ -230,230 +173,97 @@ export default function HomePage() {
     }
   };
 
-  const handleSearch = async (queryText: string) => {
-    if (!selectedCourseId || !queryText.trim()) return;
-    setSearching(true);
-    setSearchError(null);
-    try {
-      const res = await api.searchCourse(
-        selectedCourseId,
-        queryText.trim(),
-        5,
-        1
-      );
-      setSearchResult(res);
-    } catch (err) {
-      setSearchError(
-        err instanceof QuizForgeApiError
-          ? err
-          : new QuizForgeApiError(500, "SEARCH_ERROR", "Lỗi truy xuất RAG.")
-      );
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  const handleGenerate = async (req: GenerateQuestionsRequest) => {
+  const handleDeleteDocument = async (docId: string) => {
     if (!selectedCourseId) return;
-    setGenerating(true);
-    setGenerationError(null);
-    setGenerationResult(null);
-    const { count: requestedCount, ...settings } = req;
+    const target = documents.find((doc) => doc.doc_id === docId);
+    const label = target?.file_name ?? docId;
+    const confirmed =
+      typeof window === "undefined" ||
+      window.confirm(
+        `Xóa tài liệu "${label}"? Nội dung đã lập chỉ mục cũng bị xóa và bạn sẽ cần tải lại file nếu muốn dùng tiếp.`
+      );
+    if (!confirmed) return;
+
+    setDeletingDocId(docId);
+    setUploadError(null);
+    setUploadSuccess(null);
     try {
-      const res = await api.generateQuestions(selectedCourseId, req);
-      setGenerationResult(res);
-      setGenerationBatch(res.questions);
-      setGenerationTarget(requestedCount);
-      setGenerationSettings(settings);
-      const [qs, h] = await Promise.all([
-        api.listQuestions(selectedCourseId),
-        api.getHealth(),
-      ]);
-      setQuestions(qs);
-      setHealth(h);
+      await api.deleteDocument(selectedCourseId, docId);
+      setDocuments((prev) => prev.filter((doc) => doc.doc_id !== docId));
+      setUploadSuccess(`Đã xóa "${label}" khỏi học phần.`);
+      void refreshCourseData(selectedCourseId);
     } catch (err) {
-      setGenerationError(
+      setUploadError(
         err instanceof QuizForgeApiError
           ? err
-          : new QuizForgeApiError(
-              500,
-              "GENERATION_ERROR",
-              "Không thể sinh câu hỏi."
-            )
+          : new QuizForgeApiError(500, "DELETE_ERROR", "Lỗi khi xóa tài liệu.")
       );
     } finally {
-      setGenerating(false);
+      setDeletingDocId(null);
     }
   };
 
-  const handleRefillGeneration = async () => {
-    if (!selectedCourseId || !generationSettings) return;
-    const missing = countBatchShortfall(generationTarget, generationBatch);
-    if (missing <= 0) return;
-    setGenerating(true);
-    setGenerationError(null);
-    try {
-      const res = await api.generateQuestions(selectedCourseId, {
-        ...generationSettings,
-        count: missing,
-      });
-      setGenerationResult(res);
-      setGenerationBatch((prev) => mergeQuestionBatch(prev, res.questions));
-      const [qs, h] = await Promise.all([
-        api.listQuestions(selectedCourseId),
-        api.getHealth(),
-      ]);
-      setQuestions(qs);
-      setHealth(h);
-    } catch (err) {
-      setGenerationError(
-        err instanceof QuizForgeApiError
-          ? err
-          : new QuizForgeApiError(
-              500,
-              "GENERATION_ERROR",
-              "Không thể sinh bù câu hỏi."
-            )
-      );
-    } finally {
-      setGenerating(false);
-    }
-  };
-
-  const handleReviewQuestion = async (
-    questionId: string,
-    status: "accepted" | "rejected"
-  ) => {
-    setReviewingId(questionId);
-    setReviewError(null);
-    try {
-      const updated = await api.reviewQuestion(questionId, status);
-      setQuestions((prev) => replaceQuestionInList(prev, updated));
-      setGenerationBatch((prev) => replaceQuestionInList(prev, updated));
-      setPracticeSession((prev) =>
-        prev
-          ? {
-              ...prev,
-              questions: replaceQuestionInList(prev.questions, updated),
-            }
-          : null
-      );
-    } catch (err) {
-      setReviewError(
-        err instanceof QuizForgeApiError
-          ? err
-          : new QuizForgeApiError(
-              500,
-              "REVIEW_ERROR",
-              "Không thể cập nhật trạng thái duyệt."
-            )
-      );
-    } finally {
-      setReviewingId(null);
-    }
-  };
-
-  const handleStartPractice = (
-    subset: TargetMCQuestion[],
-    mode: PracticeMode,
-    inspectOnly = false
-  ) => {
-    // Rejected questions stay visible in the bank for review, but they must
-    // never be mixed into a practice session. Inspect-only is the exception:
-    // it is how a reviewer opens a rejected question's evidence.
-    const playable = inspectOnly ? subset : usableQuestions(subset);
-    if (playable.length === 0) return;
-    let ordered = [...playable];
-    if (mode === "remedial") {
-      ordered.sort(
-        (a, b) =>
-          BLOOM_META[a.bloom_level].order - BLOOM_META[b.bloom_level].order
-      );
-    }
-    setPracticeSession({ questions: ordered, mode, inspectOnly });
-  };
-
-  const handleStartDiagnostic = async () => {
+  const handleStartExam = async () => {
     if (!selectedCourseId) return;
-    setDiagnosticStarting(true);
-    setDiagnosticError(null);
+    setExamStarting(true);
+    setExamError(null);
+    setExamSession(null);
+    setExamResult(null);
+    setExamCoverage(null);
+    setExamBlueprint([]);
     try {
-      let pool = usableQuestions(await api.listQuestions(selectedCourseId));
-
-      // The entry test is the first thing a learner should be able to do after
-      // uploading. When the bank is still too small, generate a short pool
-      // instead of sending them back to the workspace to figure it out. The
-      // quality gate can reject some drafts, so retry a couple of times before
-      // giving up: a single round is not guaranteed to reach 4 accepted items.
-      let rounds = 0;
-      while (pool.length < 4 && rounds < 3) {
-        rounds += 1;
-        const count = Math.min(10, Math.max(4, 6 - pool.length));
-        await api.generateQuestions(selectedCourseId, {
-          count,
-          bloom_level: "understand",
-          difficulty: "medium",
-          language: "vi",
-        });
-        const [freshQuestions, freshHealth] = await Promise.all([
-          api.listQuestions(selectedCourseId),
-          api.getHealth(),
-        ]);
-        setQuestions(freshQuestions);
-        setHealth(freshHealth);
-        const freshPool = usableQuestions(freshQuestions);
-        if (freshPool.length <= pool.length) break;
-        pool = freshPool;
-      }
-
-      if (pool.length < 4) {
-        throw new QuizForgeApiError(
-          422,
-          "DIAGNOSTIC_NOT_READY",
-          `Kho hiện có ${pool.length} câu hỏi dùng được, cần ít nhất 4 câu để tạo bài kiểm tra.`
-        );
-      }
-
-      const session = await api.startDiagnostic(selectedCourseId, {
+      const created = await api.createExam(selectedCourseId, {
         learner_id: learnerId,
-        question_count: 8,
       });
-      setDiagnosticSession(session);
-      setActiveTab("diagnostic");
+      setExamSession(created.session);
+      setExamCoverage(created.coverage);
+      setExamBlueprint(created.blueprint);
+      setActiveTab("exam");
+      const [qs, h] = await Promise.all([
+        api.listQuestions(selectedCourseId),
+        api.getHealth(),
+      ]);
+      setQuestions(qs);
+      setHealth(h);
+      void refreshProfile(selectedCourseId, learnerId);
     } catch (err) {
-      setDiagnosticError(
+      setExamError(
         err instanceof QuizForgeApiError
           ? err
           : new QuizForgeApiError(
               500,
-              "DIAGNOSTIC_ERROR",
-              "Không thể tạo bài kiểm tra đầu vào."
+              "EXAM_ERROR",
+              "Không thể tạo đề kiểm tra."
             )
       );
-      setActiveTab("diagnostic");
+      setActiveTab("exam");
     } finally {
-      setDiagnosticStarting(false);
+      setExamStarting(false);
     }
   };
 
-  const handleAnswerDiagnostic = async (
+  const handleAnswerExam = async (
     questionId: string,
     optionId: OptionId | null
   ) => {
-    if (!diagnosticSession) return;
-    setDiagnosticSubmitting(true);
-    setDiagnosticError(null);
+    if (!examSession) return;
+    setExamSubmitting(true);
+    setExamError(null);
     try {
-      const updated = await api.answerDiagnostic(diagnosticSession.session_id, {
+      const updated = await api.answerDiagnostic(examSession.session_id, {
         question_id: questionId,
         selected_option_id: optionId,
       });
-      setDiagnosticSession(updated);
-      if (updated.result && selectedCourseId) {
-        void refreshProfile(selectedCourseId, learnerId);
+      setExamSession(updated);
+      if (updated.result) {
+        setExamResult(updated.result);
+        if (selectedCourseId) {
+          void refreshProfile(selectedCourseId, learnerId);
+          void refreshCourseData(selectedCourseId);
+        }
       }
     } catch (err) {
-      setDiagnosticError(
+      setExamError(
         err instanceof QuizForgeApiError
           ? err
           : new QuizForgeApiError(
@@ -463,71 +273,9 @@ export default function HomePage() {
             )
       );
     } finally {
-      setDiagnosticSubmitting(false);
+      setExamSubmitting(false);
     }
   };
-
-  const handlePracticeRecommendation = (recommendation: Recommendation) => {
-    const wanted = new Set(recommendation.question_ids);
-    const pool = usableQuestions(questions);
-    const subset = pool.filter((question) => wanted.has(question.id));
-    handleStartPractice(subset.length > 0 ? subset : pool, "adaptive", false);
-  };
-
-  const handleRecordAttempt = (attempt: LocalAttemptRecord) => {
-    setAttempts((prev) => {
-      const next = [...prev, attempt];
-      saveAttempts(next);
-      return next;
-    });
-  };
-
-  const handleClearHistory = () => {
-    setAttempts([]);
-    saveAttempts([]);
-  };
-
-  const handleAddCustomTopic = (topic: string) => {
-    if (!selectedCourseId) return;
-    setCustomTopics((prev) => {
-      if (prev.includes(topic)) return prev;
-      const next = [...prev, topic];
-      saveCustomTopics(selectedCourseId, next);
-      return next;
-    });
-  };
-
-  const handleRemoveCustomTopic = (topic: string) => {
-    if (!selectedCourseId) return;
-    setCustomTopics((prev) => {
-      const next = prev.filter((item) => item !== topic);
-      saveCustomTopics(selectedCourseId, next);
-      return next;
-    });
-  };
-
-  if (practiceSession) {
-    return (
-      <QuizAndCitationView
-        courseName={selectedCourse?.name || "Học phần"}
-        questions={practiceSession.questions}
-        mode={practiceSession.mode}
-        inspectOnly={practiceSession.inspectOnly}
-        onExit={() => setPracticeSession(null)}
-        onRecordAttempt={handleRecordAttempt}
-        onReviewQuestion={handleReviewQuestion}
-        onLoadNeighborChunks={async (q) => {
-          if (!selectedCourseId) return [];
-          const res = await api.searchCourse(selectedCourseId, q, 3, 2);
-          return res.chunks;
-        }}
-      />
-    );
-  }
-
-  const draftCount = questions.filter((q) => q.status === "draft").length;
-  const acceptedCount = questions.filter((q) => q.status === "accepted").length;
-  const practicePool = usableQuestions(questions);
 
   return (
     <>
@@ -540,116 +288,58 @@ export default function HomePage() {
         onOpenCreateCourse={() => setCreateModalOpen(true)}
         health={health}
         healthError={healthError}
-        draftCount={draftCount}
-        acceptedCount={acceptedCount}
-        totalQuestions={questions.length}
-        searchQuery={searchQuery}
-        onSearchQueryChange={setSearchQuery}
-        onRunGlobalSearch={() => {
-          setActiveTab("workspace");
-          void handleSearch(searchQuery);
-        }}
-        onStartQuickPractice={() =>
-          handleStartPractice(practicePool, "adaptive", false)
-        }
+        questionCount={questions.length}
       >
         {activeTab === "workspace" && (
           <WorkspaceView
             course={selectedCourse}
             health={health}
             documents={documents}
-            questions={questions}
-            practicePool={practicePool}
-            generationBatch={generationBatch}
-            generationTarget={generationTarget}
-            customTopics={customTopics}
-            onAddCustomTopic={handleAddCustomTopic}
-            onRemoveCustomTopic={handleRemoveCustomTopic}
+            questionCount={questions.length}
+            hasProfile={Boolean(profile?.assessed)}
             onOpenCreateCourse={() => setCreateModalOpen(true)}
             onUploadFile={handleUploadFile}
             uploading={uploading}
             uploadError={uploadError}
             uploadSuccess={uploadSuccess}
-            searchQuery={searchQuery}
-            onSearchQueryChange={setSearchQuery}
-            onSearch={handleSearch}
-            searching={searching}
-            searchResult={searchResult}
-            searchError={searchError}
-            onGenerate={handleGenerate}
-            generating={generating}
-            generationResult={generationResult}
-            generationError={generationError}
-            onRefillGeneration={handleRefillGeneration}
-            onGoToBank={() => setActiveTab("bank")}
-            onStartPractice={(mode) =>
-              handleStartPractice(practicePool, mode, false)
-            }
-            onStartBatchPractice={(mode) =>
-              handleStartPractice(generationBatch, mode, false)
-            }
-            onStartDiagnostic={handleStartDiagnostic}
-            onReviewQuestion={handleReviewQuestion}
-            reviewingId={reviewingId}
+            onDeleteDocument={handleDeleteDocument}
+            deletingDocId={deletingDocId}
+            onStartExam={handleStartExam}
+            examStarting={examStarting}
+            examError={examError}
+            lastCoverage={examCoverage}
+            onOpenResults={() => setActiveTab("results")}
           />
         )}
 
-        {activeTab === "diagnostic" && (
-          <DiagnosticView
+        {activeTab === "exam" && (
+          <ExamView
             course={selectedCourse}
             profile={profile}
-            session={diagnosticSession}
-            availableQuestions={practicePool.length}
-            starting={diagnosticStarting}
-            submitting={diagnosticSubmitting}
+            session={examSession}
+            coverage={examCoverage}
+            blueprint={examBlueprint}
+            starting={examStarting}
+            submitting={examSubmitting}
             profileLoading={profileLoading}
-            error={diagnosticError}
-            onStart={handleStartDiagnostic}
-            onAnswer={handleAnswerDiagnostic}
-            onPracticeRecommendation={handlePracticeRecommendation}
+            error={examError}
+            onStart={handleStartExam}
+            onAnswer={handleAnswerExam}
             onOpenWorkspace={() => setActiveTab("workspace")}
+            onOpenResults={() => setActiveTab("results")}
           />
         )}
 
-        {activeTab === "bank" && (
-          <QuestionBankView
-            courseName={selectedCourse?.name || "Chưa chọn học phần"}
-            questions={questions}
-            loading={loadingQuestions}
-            onReview={handleReviewQuestion}
-            reviewingId={reviewingId}
-            reviewError={reviewError}
-            onInspectQuestion={(q) =>
-              handleStartPractice([q], "adaptive", true)
-            }
-            onPracticeQuestions={(subset) =>
-              handleStartPractice(subset, "adaptive", false)
-            }
-          />
-        )}
-
-        {activeTab === "mastery" && (
-          <MasteryView
-            courseId={selectedCourseId}
-            courseName={selectedCourse?.name || "Tất cả học phần"}
-            attempts={attempts}
+        {activeTab === "results" && (
+          <ResultsView
+            course={selectedCourse}
             profile={profile}
-            onPracticeWeakest={() =>
-              handleStartPractice(practicePool, "remedial", false)
-            }
-            onClearHistory={handleClearHistory}
-          />
-        )}
-
-        {activeTab === "history" && (
-          <HistoryView
-            courseId={selectedCourseId}
-            attempts={attempts}
-            questions={questions}
-            onInspectQuestion={(q) =>
-              handleStartPractice([q], "adaptive", true)
-            }
-            onClearHistory={handleClearHistory}
+            latestResult={examResult}
+            loading={profileLoading}
+            startingExam={examStarting}
+            onStartExam={handleStartExam}
+            onOpenWorkspace={() => setActiveTab("workspace")}
+            onOpenExam={() => setActiveTab("exam")}
           />
         )}
       </AppShell>

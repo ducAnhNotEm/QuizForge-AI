@@ -867,6 +867,22 @@ class Recommendation(BaseModel):
     question_ids: list[str] = Field(default_factory=list)
 
 
+class CognitiveMastery(BaseModel):
+    """Per-Bloom performance for one exam or the cumulative profile.
+
+    ``mastery`` is the share of correct answers at that cognitive tier, while
+    ``level`` applies the same thresholds as topic mastery so the UI can label
+    each tier consistently.
+    """
+
+    bloom_level: BloomLevel
+    name: str
+    attempts: int = Field(ge=0)
+    correct: int = Field(ge=0)
+    mastery: float = Field(ge=0, le=1)
+    level: LearnerLevel
+
+
 class DiagnosticResult(BaseModel):
     session_id: str
     course_id: str
@@ -878,6 +894,11 @@ class DiagnosticResult(BaseModel):
     correct: int = Field(ge=0)
     level: LearnerLevel
     topics: list[TopicMastery] = Field(default_factory=list)
+    cognitive: list[CognitiveMastery] = Field(default_factory=list)
+    cognitive_level: Optional[BloomLevel] = Field(
+        default=None,
+        description="Highest Bloom tier performed at a proficient level in this exam",
+    )
     weakest_topic: Optional[TopicMastery] = None
     recommendation: Recommendation
     completed_at: datetime
@@ -904,6 +925,8 @@ class LearnerProfile(BaseModel):
     sessions: int = Field(ge=0)
     answered: int = Field(ge=0)
     topics: list[TopicMastery] = Field(default_factory=list)
+    cognitive: list[CognitiveMastery] = Field(default_factory=list)
+    cognitive_level: Optional[BloomLevel] = None
     weakest_topic: Optional[TopicMastery] = None
     recommendation: Recommendation
     updated_at: Optional[datetime] = None

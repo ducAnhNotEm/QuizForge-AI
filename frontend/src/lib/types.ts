@@ -166,6 +166,15 @@ export interface Recommendation {
   question_ids: string[];
 }
 
+export interface CognitiveMastery {
+  bloom_level: BloomLevel;
+  name: string;
+  attempts: number;
+  correct: number;
+  mastery: number;
+  level: LearnerLevel;
+}
+
 export interface DiagnosticResult {
   session_id: string;
   course_id: string;
@@ -177,6 +186,8 @@ export interface DiagnosticResult {
   correct: number;
   level: LearnerLevel;
   topics: TopicMastery[];
+  cognitive: CognitiveMastery[];
+  cognitive_level: BloomLevel | null;
   weakest_topic: TopicMastery | null;
   recommendation: Recommendation;
   completed_at: string;
@@ -203,6 +214,8 @@ export interface LearnerProfile {
   sessions: number;
   answered: number;
   topics: TopicMastery[];
+  cognitive: CognitiveMastery[];
+  cognitive_level: BloomLevel | null;
   weakest_topic: TopicMastery | null;
   recommendation: Recommendation;
   updated_at?: string | null;
@@ -216,6 +229,51 @@ export interface StartDiagnosticRequest {
 export interface AnswerDiagnosticRequest {
   question_id: string;
   selected_option_id: OptionId | null;
+}
+
+// --------------------------------------------------------------------------- //
+// Full-coverage exam (backend/exam_plan.py + POST /courses/{id}/exams)
+// --------------------------------------------------------------------------- //
+
+export interface CreateExamRequest {
+  learner_id?: string;
+  question_count?: number;
+  language?: "vi" | "en";
+}
+
+export interface ExamBlueprintItem {
+  bloom_level: BloomLevel;
+  difficulty: DifficultyLevel;
+  count: number;
+}
+
+export interface ExamCoverage {
+  documents: number;
+  chunks_sampled: number;
+  chunks_planned: number;
+  chunks_used: number;
+  questions_planned: number;
+  questions_generated: number;
+  questions_reused: number;
+  questions_fallback: number;
+  questions_total: number;
+  rejected: number;
+  failed_batches: number;
+  retried_slots: number;
+  recovered_slots: number;
+}
+
+export interface ExamGenerationMeta {
+  provider?: string;
+  model?: string;
+  prompt_version?: string;
+}
+
+export interface ExamCreated {
+  session: DiagnosticSession;
+  blueprint: ExamBlueprintItem[];
+  coverage: ExamCoverage;
+  generation: ExamGenerationMeta;
 }
 
 

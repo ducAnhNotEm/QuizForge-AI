@@ -29,6 +29,7 @@ from backend.mcq_parsing import canon_text, has_positional_option
 from backend.schemas import (
     BloomLevel,
     DifficultyLevel,
+    QuestionStatus,
     TargetMCQuestion,
     questgen_to_target_schema,
 )
@@ -176,6 +177,16 @@ def validate_generated_questions(
     question_id_prefix: str = "q",
     bloom_level: Optional[Union[BloomLevel, str]] = None,
     difficulty: Optional[Union[DifficultyLevel, str]] = None,
+    question_plan: Optional[
+        Sequence[
+            tuple[
+                Union[BloomLevel, str],
+                Union[DifficultyLevel, str],
+                Optional[str],
+            ]
+        ]
+    ] = None,
+    status: Union[QuestionStatus, str] = QuestionStatus.DRAFT,
     prompt_version: Optional[str] = None,
     generator_model: Optional[str] = None,
     concept_ids: Optional[Sequence[str]] = None,
@@ -191,6 +202,12 @@ def validate_generated_questions(
     the prompt, because ``evidence_quote`` is checked against those contents.
     Per-question failures are collected in ``rejected``; only a malformed
     envelope raises ``QualityGateError``.
+
+    ``question_plan`` maps each raw question index to the Bloom/difficulty pair
+    the prompt asked for. A third optional item is the ``source_id`` that the
+    question must cite, so an exam can guarantee one question per planned chunk
+    instead of letting the model reuse a favourite page. It also lets one batch
+    carry a mixed exam blueprint while keeping tag assignment exact.
     """
     payload = parse_question_payload(raw_output)
     raw_questions = payload["questions"]
@@ -217,6 +234,14 @@ def validate_generated_questions(
             rejected.append(_reject(index, "duplicate question stem", raw_question))
             continue
 
+        planned_bloom, planned_difficulty = bloom_level, difficulty
+        expected_source_id: Optional[str] = None
+        if question_plan is not None and index < len(question_plan):
+            entry = question_plan[index]
+            planned_bloom, planned_difficulty = entry[0], entry[1]
+            if len(entry) > 2 and entry[2]:
+                expected_source_id = str(entry[2]).strip() or None
+
         source_ids = _source_ids(raw_question)
         if require_evidence:
             if source_ids is None or not source_ids:
@@ -228,6 +253,15 @@ def validate_generated_questions(
             if unknown:
                 rejected.append(
                     _reject(index, f"unknown source_ids: {unknown}", raw_question)
+                )
+                continue
+            if expected_source_id is not None and expected_source_id not in source_ids:
+                rejected.append(
+                    _reject(
+                        index,
+                        f"question must cite its assigned source {expected_source_id}",
+                        raw_question,
+                    )
                 )
                 continue
             evidence_quote = str(raw_question.get("evidence_quote") or "").strip()
@@ -243,7 +277,13 @@ def validate_generated_questions(
                     )
                 )
                 continue
-            if not find_evidence(evidence_quote, source_refs, source_ids):
+            # The planned source is the coverage unit: the evidence must be
+            # found there, not merely in another source the question happens to
+            # cite alongside it.
+            evidence_source_ids = (
+                [expected_source_id] if expected_source_id is not None else source_ids
+            )
+            if not find_evidence(evidence_quote, source_refs, evidence_source_ids):
                 rejected.append(
                     _reject(
                         index,
@@ -278,15 +318,16 @@ def validate_generated_questions(
         if source_ids is not None:
             adapter_input["source_ids"] = source_ids
 
+        adapter_status = status.value if isinstance(status, QuestionStatus) else status
         try:
             question = questgen_to_target_schema(
                 adapter_input,
                 question_id=_question_id(question_id_prefix, stem, course_id),
                 course_id=course_id,
                 source_lookup=source_lookup,
-                status="draft",
-                bloom_level=bloom_level,
-                difficulty=difficulty,
+                status=adapter_status,
+                bloom_level=planned_bloom,
+                difficulty=planned_difficulty,
                 strict_sources=True,
                 strict_labels=False,
                 shuffle=shuffle,

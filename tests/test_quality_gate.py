@@ -225,3 +225,59 @@ def test_sources_to_lookup_builds_adapter_table():
     assert lookup["S1"]["chunk_id"] == "chunk-1"
     assert lookup["S1"]["page"] == 1
     assert lookup["S1"]["snippet"].startswith("Tìm kiếm")
+
+
+SECOND_SOURCE = ContextSource(
+    source_id="S2",
+    chunk_id="chunk-2",
+    doc_id="doc-1",
+    file_name="lesson.txt",
+    page=2,
+    chunk_index=1,
+    location="Trang 2",
+    content="Mảng liên kết không hỗ trợ truy cập ngẫu nhiên theo chỉ số.",
+)
+
+
+def test_question_plan_can_require_a_specific_source_and_tier():
+    result = validate_generated_questions(
+        payload(valid_question(source_ids=["S1"])),
+        course_id="course-1",
+        source_refs=[SOURCE, SECOND_SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[(BloomLevel.APPLY, "hard", "S1")],
+    )
+
+    assert result.accepted_count == 1
+    question = result.questions[0]
+    assert question.bloom_level is BloomLevel.APPLY
+    assert question.difficulty.value == "hard"
+
+
+def test_question_plan_rejects_a_question_that_ignores_its_assigned_source():
+    result = validate_generated_questions(
+        payload(valid_question(source_ids=["S1"])),
+        course_id="course-1",
+        source_refs=[SOURCE, SECOND_SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[(BloomLevel.APPLY, "hard", "S2")],
+    )
+
+    assert result.accepted_count == 0
+    assert "assigned source S2" in result.rejected[0].reason
+
+
+def test_question_plan_requires_evidence_from_the_assigned_source():
+    result = validate_generated_questions(
+        payload(valid_question(source_ids=["S1", "S2"])),
+        course_id="course-1",
+        source_refs=[SOURCE, SECOND_SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[(BloomLevel.APPLY, "hard", "S2")],
+    )
+
+    assert result.accepted_count == 0
+    assert "not found" in result.rejected[0].reason

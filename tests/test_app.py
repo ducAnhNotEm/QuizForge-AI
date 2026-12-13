@@ -16,6 +16,7 @@ from backend.schemas import (
     ParsedPage,
     RetrievalResult,
     RetrievedChunk,
+    TargetMCQuestion,
 )
 
 EVIDENCE = "mảng đã được sắp xếp"
@@ -38,12 +39,23 @@ class FakeLLM:
         )
 
 
+class FakeVectorStore:
+    def __init__(self):
+        self.deleted = []
+
+    def delete_document(self, *, course_id, doc_id):
+        self.deleted.append((course_id, doc_id))
+
+
 class FakeRetriever:
-    def __init__(self, chunks, fallback_chunks=None):
+    def __init__(self, chunks, fallback_chunks=None, vector_store=None):
         self.chunks = chunks
         self.fallback_chunks = chunks if fallback_chunks is None else fallback_chunks
         self.calls = []
         self.fallback_calls = []
+        self.vector_store = (
+            vector_store if vector_store is not None else FakeVectorStore()
+        )
 
     def retrieve(self, *, query, course_id, top_k=5, neighbor_window=0, **kwargs):
         self.calls.append(
@@ -563,3 +575,256 @@ def test_list_questions_filters_by_status():
 
     assert drafts["data"] == []
     assert [item["id"] for item in accepted["data"]] == [question["id"]]
+
+
+# --------------------------------------------------------------------------- #
+# Document deletion
+# --------------------------------------------------------------------------- #
+
+
+def test_delete_document_removes_vectors_record_and_concepts():
+    client, services = make_client()
+    course_id = create_course(client)
+    uploaded = upload(client, course_id).json()["data"]
+    assert client.get(f"/api/courses/{course_id}/concepts").json()["data"]
+
+    response = client.delete(
+        f"/api/courses/{course_id}/documents/{uploaded['doc_id']}"
+    )
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["data"]["vectors_deleted"] is True
+    assert services.retriever.vector_store.deleted == [
+        (course_id, uploaded["doc_id"])
+    ]
+    assert client.get(f"/api/courses/{course_id}/documents").json()["data"] == []
+    assert client.get(f"/api/courses/{course_id}/concepts").json()["data"] == []
+    # The hash is released, so the same content can be indexed again.
+    assert upload(client, course_id).status_code == 201
+
+
+def test_delete_document_rejects_unknown_or_wrong_course():
+    client, _ = make_client()
+    first = create_course(client, "Mon A")
+    second = create_course(client, "Mon B")
+    uploaded = upload(client, first).json()["data"]
+
+    missing = client.delete(f"/api/courses/{first}/documents/doc_missing")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "DOCUMENT_NOT_FOUND"
+
+    wrong_course = client.delete(
+        f"/api/courses/{second}/documents/{uploaded['doc_id']}"
+    )
+    assert wrong_course.status_code == 404
+
+    unknown_course = client.delete("/api/courses/course_missing/documents/x")
+    assert unknown_course.status_code == 404
+    assert unknown_course.json()["error"]["code"] == "COURSE_NOT_FOUND"
+
+
+# --------------------------------------------------------------------------- #
+# Draft question editing
+# --------------------------------------------------------------------------- #
+
+
+def generate_one(client, course_id):
+    response = client.post(
+        f"/api/courses/{course_id}/questions/generate", json={"count": 1}
+    )
+    assert response.status_code == 200
+    return response.json()["data"]["questions"][0]
+
+
+def test_edit_draft_question_updates_content_but_not_identity():
+    client, services = make_client()
+    course_id = create_course(client)
+    question = generate_one(client, course_id)
+
+    response = client.patch(
+        f"/api/questions/{question['id']}",
+        json={
+            "question": "Dieu kien bat buoc cua tim kiem nhi phan la gi?",
+            "options": [
+                "Mang da duoc sap xep",
+                "Mang rong",
+                "Mang chi chua so duong",
+                "Mang co dung hai phan tu",
+            ],
+            "correct_option_id": "B",
+            "explanation": "Chi mang da sap xep moi loai duoc nua khoang tim kiem.",
+            "difficulty": "hard",
+            "bloom_level": "apply",
+            "evidence_quote": "mang da duoc sap xep",
+        },
+    )
+    data = response.json()["data"]
+
+    assert response.status_code == 200
+    assert data["id"] == question["id"]
+    assert data["course_id"] == course_id
+    assert data["status"] == "draft"
+    assert data["question"].startswith("Dieu kien")
+    assert [item["text"] for item in data["options"]][:2] == [
+        "Mang da duoc sap xep",
+        "Mang rong",
+    ]
+    assert data["correct_option_id"] == "B"
+    assert data["difficulty"] == "hard"
+    assert data["bloom_level"] == "apply"
+    assert services.questions.get(question["id"]).correct_option_id == "B"
+
+
+def test_edit_accepted_question_is_rejected():
+    client, _ = make_client()
+    course_id = create_course(client)
+    question = generate_one(client, course_id)
+    client.patch(
+        f"/api/questions/{question['id']}/review", json={"status": "accepted"}
+    )
+
+    response = client.patch(
+        f"/api/questions/{question['id']}", json={"question": "Doi cau da duyet?"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "QUESTION_NOT_EDITABLE"
+
+
+def test_edit_question_rejects_duplicate_stem():
+    client, services = make_client()
+    course_id = create_course(client)
+    first = generate_one(client, course_id)
+    services.questions.add(
+        TargetMCQuestion(
+            id="q_manual",
+            course_id=course_id,
+            question="Mot cau hoi khac hoan toan ve sap xep?",
+            options=[
+                {"id": "A", "text": "Dap an A"},
+                {"id": "B", "text": "Dap an B"},
+                {"id": "C", "text": "Dap an C"},
+                {"id": "D", "text": "Dap an D"},
+            ],
+            correct_option_id="A",
+            explanation="Giai thich khac du dai de hop le.",
+        )
+    )
+
+    response = client.patch(
+        "/api/questions/q_manual", json={"question": first["question"]}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "DUPLICATE_QUESTION"
+
+
+def test_edit_question_validates_payload_and_missing_id():
+    client, _ = make_client()
+    course_id = create_course(client)
+    question = generate_one(client, course_id)
+
+    invalid = client.patch(
+        f"/api/questions/{question['id']}", json={"options": ["Mot", "Hai"]}
+    )
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    missing = client.patch(
+        "/api/questions/q_missing", json={"question": "Cau hoi moi du dai?"}
+    )
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "QUESTION_NOT_FOUND"
+
+
+# --------------------------------------------------------------------------- #
+# SQLite persistence through the HTTP layer
+# --------------------------------------------------------------------------- #
+
+
+def make_sqlite_client(path):
+    from backend.learning import LearningService
+    from backend.storage import (
+        SqliteConceptCatalog,
+        SqliteCourseCatalog,
+        SqliteDatabase,
+        SqliteProfileStore,
+        SqliteQuestionBank,
+    )
+
+    database = SqliteDatabase(path)
+    services = AppServices(
+        courses=SqliteCourseCatalog(database),
+        questions=SqliteQuestionBank(database),
+        concepts=SqliteConceptCatalog(database),
+        learning=LearningService(profile_store=SqliteProfileStore(database)),
+        parse_document=fake_parse_document,
+        index_document=fake_index_document,
+        retriever=FakeRetriever([make_chunk()]),
+        llm_client=FakeLLM(llm_output(question_payload())),
+        max_upload_bytes=1024,
+        storage_backend=f"sqlite:{database.path}",
+    )
+    return TestClient(create_app(services)), services, database
+
+
+def test_courses_documents_questions_and_concepts_survive_a_restart(tmp_path):
+    path = tmp_path / "app.db"
+    client, services, database = make_sqlite_client(path)
+    course_id = create_course(client)
+    document = upload(client, course_id).json()["data"]
+    question = generate_one(client, course_id)
+    database.close()
+
+    restarted, _, database = make_sqlite_client(path)
+    assert restarted.get("/api/courses").json()["data"][0]["id"] == course_id
+    assert (
+        restarted.get(f"/api/courses/{course_id}/documents").json()["data"][0][
+            "doc_id"
+        ]
+        == document["doc_id"]
+    )
+    assert (
+        restarted.get(f"/api/courses/{course_id}/questions").json()["data"][0]["id"]
+        == question["id"]
+    )
+    assert restarted.get(f"/api/courses/{course_id}/concepts").json()["data"]
+    assert restarted.get("/api/health").json()["data"]["storage"].startswith("sqlite:")
+    database.close()
+
+
+def test_from_environment_switches_between_memory_and_sqlite(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUIZFORGE_DB_PATH", "memory")
+    memory_services = AppServices.from_environment()
+    assert memory_services.storage_backend == "memory"
+
+    monkeypatch.setenv("QUIZFORGE_DB_PATH", str(tmp_path / "env.db"))
+    sqlite_services = AppServices.from_environment()
+    assert sqlite_services.storage_backend.startswith("sqlite:")
+
+    client = TestClient(create_app(sqlite_services))
+    course_id = create_course(client)
+
+    reopened = AppServices.from_environment()
+    restarted = TestClient(create_app(reopened))
+    assert restarted.get("/api/courses").json()["data"][0]["id"] == course_id
+
+
+def test_retrieval_max_distance_is_configurable(monkeypatch):
+    from backend.app import ApiError, _retrieval_max_distance
+    from backend.retrieval import DEFAULT_MAX_DISTANCE
+
+    monkeypatch.delenv("QUIZFORGE_RETRIEVAL_MAX_DISTANCE", raising=False)
+    assert _retrieval_max_distance() == DEFAULT_MAX_DISTANCE
+
+    monkeypatch.setenv("QUIZFORGE_RETRIEVAL_MAX_DISTANCE", "0.7")
+    assert _retrieval_max_distance() == 0.7
+
+    monkeypatch.setenv("QUIZFORGE_RETRIEVAL_MAX_DISTANCE", "not-a-number")
+    with pytest.raises(ApiError):
+        _retrieval_max_distance()
+
+    monkeypatch.setenv("QUIZFORGE_RETRIEVAL_MAX_DISTANCE", "-1")
+    with pytest.raises(ApiError):
+        _retrieval_max_distance()

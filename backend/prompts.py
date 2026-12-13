@@ -31,7 +31,7 @@ from backend.schemas import (
     RetrievedChunk,
 )
 
-PROMPT_VERSION = "mcq-v1.3"
+PROMPT_VERSION = "mcq-v1.4"
 MAX_MISCONCEPTIONS = 5
 MAX_PROMPT_CONCEPTS = 8
 
@@ -230,6 +230,9 @@ def _build_user_prompt(
     concepts: Sequence[str],
     misconceptions: Sequence[str],
     language: str,
+    plan: Optional[
+        Sequence[tuple[BloomLevel, DifficultyLevel, Optional[str]]]
+    ] = None,
 ) -> str:
     lines = [
         context_text,
@@ -245,10 +248,40 @@ def _build_user_prompt(
             "không bịa khái niệm ngoài tài liệu):"
         )
         lines += [f"  + {item}" for item in concepts]
+    lines += [f"- Số câu hỏi cần sinh: {count}"]
+    if plan:
+        lines.append(
+            "- KẾ HOẠCH NHẬN THỨC bắt buộc (giữ đúng thứ tự câu; mỗi câu hỏi "
+            "phải bám vào một đoạn nguồn khác nhau khi ngữ cảnh có đủ đoạn):"
+        )
+        has_assigned_source = False
+        for index, planned in enumerate(plan, start=1):
+            planned_bloom, planned_difficulty = planned[0], planned[1]
+            assigned_source = planned[2] if len(planned) > 2 else None
+            if assigned_source:
+                has_assigned_source = True
+            source_note = (
+                f" | Nguồn bắt buộc: {assigned_source}"
+                if assigned_source
+                else ""
+            )
+            lines.append(
+                f"  {index}. Bloom {planned_bloom.value} — "
+                f"{BLOOM_GUIDANCE[planned_bloom]} | "
+                f"Độ khó {planned_difficulty.value} — "
+                f"{DIFFICULTY_GUIDANCE[planned_difficulty]}{source_note}"
+            )
+        if has_assigned_source:
+            lines.append(
+                "- Với câu có 'Nguồn bắt buộc', source_ids phải chứa đúng "
+                "nguồn đó và evidence_quote phải trích nguyên văn từ nguồn đó."
+            )
+    else:
+        lines += [
+            f"- Mức nhận thức Bloom ({bloom.value}): {BLOOM_GUIDANCE[bloom]}",
+            f"- Độ khó ({difficulty.value}): {DIFFICULTY_GUIDANCE[difficulty]}",
+        ]
     lines += [
-        f"- Số câu hỏi cần sinh: {count}",
-        f"- Mức nhận thức Bloom ({bloom.value}): {BLOOM_GUIDANCE[bloom]}",
-        f"- Độ khó ({difficulty.value}): {DIFFICULTY_GUIDANCE[difficulty]}",
         f"- Ngôn ngữ của câu hỏi và giải thích: {_LANGUAGES[language]}",
         "- Mức Bloom và độ khó là hai tiêu chí độc lập: Bloom quyết định loại tư duy, "
         "độ khó quyết định mức tinh vi của đáp án nhiễu.",
@@ -274,12 +307,26 @@ def build_mcq_prompt(
     misconceptions: Optional[Sequence[str]] = None,
     language: str = "vi",
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+    plan: Optional[
+        Sequence[
+            tuple[
+                Union[BloomLevel, str],
+                Union[DifficultyLevel, str],
+                Optional[str],
+            ]
+        ]
+    ] = None,
 ) -> PromptPayload:
     """Dựng prompt sinh ``count`` câu hỏi trắc nghiệm.
 
     ``context`` là ``AssembledContext`` (đã gọi ``assemble_context``) hoặc danh sách
     ``RetrievedChunk`` (hàm tự đóng gói với ``max_context_tokens``).
     Lỗi tham số ném ``PromptContextError`` (code ``INVALID_ARGUMENT``).
+
+    Khi ``plan`` được truyền, mỗi câu có một cặp Bloom/độ khó riêng và
+    ``bloom_level``/``difficulty`` chỉ còn là giá trị dự phòng. Phần tử thứ ba
+    (tùy chọn) là ``source_id`` bắt buộc, ví dụ ``"S3"``, để mỗi câu bám đúng
+    đoạn tài liệu đã lên kế hoạch.
     """
     if not isinstance(count, int) or isinstance(count, bool) or not (
         1 <= count <= MAX_QUESTIONS_PER_REQUEST
@@ -295,6 +342,42 @@ def build_mcq_prompt(
         )
     bloom = _coerce_enum(BloomLevel, bloom_level, "bloom_level")
     diff = _coerce_enum(DifficultyLevel, difficulty, "difficulty")
+
+    planned: Optional[
+        list[tuple[BloomLevel, DifficultyLevel, Optional[str]]]
+    ] = None
+    if plan is not None:
+        planned = []
+        for index, item in enumerate(plan):
+            try:
+                parts = tuple(item)
+            except TypeError as exc:
+                raise PromptContextError(
+                    CODE_INVALID_ARGUMENT,
+                    f"plan[{index}] must be a (bloom_level, difficulty[, source_id]) tuple",
+                ) from exc
+            if len(parts) not in (2, 3):
+                raise PromptContextError(
+                    CODE_INVALID_ARGUMENT,
+                    f"plan[{index}] must have 2 or 3 items, got {len(parts)}",
+                )
+            source_id = None
+            if len(parts) == 3 and parts[2]:
+                source_id = str(parts[2]).strip() or None
+            planned.append(
+                (
+                    _coerce_enum(BloomLevel, parts[0], f"plan[{index}].bloom_level"),
+                    _coerce_enum(
+                        DifficultyLevel, parts[1], f"plan[{index}].difficulty"
+                    ),
+                    source_id,
+                )
+            )
+        if len(planned) != count:
+            raise PromptContextError(
+                CODE_INVALID_ARGUMENT,
+                f"plan must contain exactly {count} items, got {len(planned)}",
+            )
 
     course = clean_single_line(course_name or "", 120)
     if not course:
@@ -329,6 +412,7 @@ def build_mcq_prompt(
         concepts_clean,
         misc_clean,
         language,
+        planned,
     )
     return PromptPayload(
         messages=[

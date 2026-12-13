@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import os
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -47,6 +49,7 @@ from backend.catalog import (
     Course,
     CourseCatalog,
     CourseNotFoundError,
+    DocumentNotFoundInCatalogError,
     DocumentRecord,
     DuplicateDocumentError,
     make_document_id,
@@ -74,10 +77,18 @@ from backend.documents import (
     parse_document as default_parse_document,
 )
 from backend.embeddings import EmbeddingError
+from backend.exam_context import assemble_context
+from backend.exam_plan import (
+    MAX_EXAM_QUESTIONS,
+    MIN_EXAM_QUESTIONS,
+    ExamSlot,
+    build_exam_blueprint,
+)
 from backend.generation import generate_validated_questions
 from backend.ingestion import index_document as default_index_document
 from backend.learning import (
     DEFAULT_DIAGNOSTIC_QUESTIONS,
+    LINEAR_STRATEGY,
     MAX_DIAGNOSTIC_QUESTIONS,
     DiagnosticCompletedError,
     DiagnosticNotFoundError,
@@ -100,18 +111,23 @@ from backend.question_bank import (
     DuplicateQuestionError,
     InMemoryQuestionBank,
     QuestionBankError,
+    QuestionNotEditableError,
     QuestionNotFoundError,
 )
 from backend.quality_gate import QualityGateError
 from backend.retrieval import (
     DEFAULT_KEYWORD_WEIGHT,
+    DEFAULT_MAX_DISTANCE,
     CourseRetriever,
     RetrievalError,
 )
 from backend.schemas import (
     BloomLevel,
+    CorrectOptionId,
     DifficultyLevel,
     DocumentChunk,
+    MIN_EXPLANATION_CHARS,
+    MIN_QUESTION_CHARS,
     OptionId,
     ParsedDocument,
     QuestionStatus,
@@ -148,6 +164,49 @@ class AppServices:
     # Blend of lexical overlap into retrieval scores. 0.0 disables it; the
     # default keeps vector similarity dominant while rewarding exact terms.
     keyword_weight: Optional[float] = DEFAULT_KEYWORD_WEIGHT
+    # Human-readable description of where courses/questions live. Shown by
+    # /api/health so a deployment can tell memory from SQLite at a glance.
+    storage_backend: str = "memory"
+
+    @classmethod
+    def from_environment(cls) -> "AppServices":
+        """Build the default bundle, using SQLite unless told otherwise.
+
+        ``QUIZFORGE_DB_PATH`` selects the database file. The special values
+        ``memory``/``:memory:`` keep everything ephemeral (tests, throwaway
+        demos). An empty value uses ``backend/data/quizforge.db``.
+        """
+        configured = os.getenv("QUIZFORGE_DB_PATH", "").strip()
+        if configured.lower() in {"memory", ":memory:", "off", "none"}:
+            return cls()
+        try:
+            from backend.storage import (
+                SqliteConceptCatalog,
+                SqliteCourseCatalog,
+                SqliteDatabase,
+                SqliteProfileStore,
+                SqliteQuestionBank,
+                default_db_path,
+            )
+
+            path = Path(configured).expanduser() if configured else default_db_path()
+            database = SqliteDatabase(path)
+        except Exception:  # pragma: no cover - disk/permission failures
+            logger.warning(
+                "could not open the SQLite database; falling back to in-memory "
+                "storage (data will not survive a restart)",
+                exc_info=True,
+            )
+            return cls()
+        return cls(
+            courses=SqliteCourseCatalog(database),
+            questions=SqliteQuestionBank(database),
+            concepts=SqliteConceptCatalog(database),
+            learning=LearningService(
+                profile_store=SqliteProfileStore(database)
+            ),
+            storage_backend=f"sqlite:{database.path}",
+        )
 
 
 class CreateCourseRequest(BaseModel):
@@ -173,6 +232,28 @@ class ReviewRequest(BaseModel):
     status: Literal["accepted", "rejected"]
 
 
+class UpdateQuestionRequest(BaseModel):
+    """Editable fields of a draft question.
+
+    Options are plain texts in A-D order; send ``correct_option_id`` in the
+    same request when you reorder them. Omitted (or ``null``) fields stay as-is.
+    """
+
+    question: Optional[str] = Field(
+        default=None, min_length=MIN_QUESTION_CHARS, max_length=2_000
+    )
+    options: Optional[list[str]] = Field(
+        default=None, min_length=4, max_length=4
+    )
+    correct_option_id: Optional[CorrectOptionId] = None
+    explanation: Optional[str] = Field(
+        default=None, min_length=MIN_EXPLANATION_CHARS, max_length=4_000
+    )
+    difficulty: Optional[DifficultyLevel] = None
+    bloom_level: Optional[BloomLevel] = None
+    evidence_quote: Optional[str] = Field(default=None, max_length=2_000)
+
+
 class UpdateConceptRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     aliases: Optional[list[str]] = Field(default=None, max_length=10)
@@ -191,6 +272,19 @@ class AnswerDiagnosticRequest(BaseModel):
         default=None,
         description="None means the learner explicitly skipped (tính là sai).",
     )
+
+
+class CreateExamRequest(BaseModel):
+    """Generate one full-coverage exam and open its linear session."""
+
+    learner_id: str = Field(default="local-learner", min_length=1, max_length=100)
+    question_count: Optional[int] = Field(
+        default=None,
+        ge=MIN_EXAM_QUESTIONS,
+        le=MAX_EXAM_QUESTIONS,
+        description="Bỏ trống để số câu co giãn theo lượng tài liệu.",
+    )
+    language: Literal["vi", "en"] = "vi"
 
 
 # --------------------------------------------------------------------------- #
@@ -279,7 +373,7 @@ def _concept_data(concept: ConceptRecord) -> dict[str, Any]:
 
 def create_app(services: Optional[AppServices] = None) -> FastAPI:
     """Build the app around an explicit ``AppServices`` bundle."""
-    services = services or AppServices()
+    services = services or AppServices.from_environment()
     if services.learning.concept_name_resolver is None:
         # Concept ids are opaque hashes; bind a resolver so diagnostic feedback
         # and the learner profile show "Mạng cảm biến không dây" instead of
@@ -313,6 +407,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 "status": "ok",
                 "prompt_version": PROMPT_VERSION,
                 "question_count": len(services.questions),
+                "storage": services.storage_backend,
             }
         )
 
@@ -414,6 +509,49 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 _document_data(record)
                 for record in services.courses.list_documents(course_id)
             ]
+        )
+
+    @app.delete("/api/courses/{course_id}/documents/{doc_id}")
+    async def delete_course_document(
+        course_id: str, doc_id: str
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        record = services.courses.get_document(doc_id)
+        if record is None or record.course_id != course_id:
+            raise ApiError(
+                404,
+                "DOCUMENT_NOT_FOUND",
+                "Không tìm thấy tài liệu trong môn học",
+                {"course_id": course_id, "doc_id": doc_id},
+            )
+
+        # Remove the searchable chunks first so a deleted document can never
+        # surface as a citation. A missing vector store (for example tests or
+        # an unconfigured embedding provider) is not fatal.
+        vectors_deleted = False
+        try:
+            retriever = _get_retriever(app, services)
+        except ApiError:
+            retriever = None
+            logger.warning(
+                "deleting document %s without cleaning vectors: "
+                "vector store is unavailable",
+                doc_id,
+                exc_info=True,
+            )
+        store = getattr(retriever, "vector_store", None)
+        delete_vectors = getattr(store, "delete_document", None)
+        if callable(delete_vectors):
+            await run_in_threadpool(
+                delete_vectors, course_id=course_id, doc_id=doc_id
+            )
+            vectors_deleted = True
+
+        services.courses.delete_document(course_id, doc_id)
+        services.concepts.remove_document(course_id, doc_id)
+        return _ok(
+            {**_document_data(record), "vectors_deleted": vectors_deleted},
+            "Đã xóa tài liệu",
         )
 
     # ------------------------------------------------------------- search
@@ -689,6 +827,489 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
         question = services.questions.review(question_id, payload.status)
         return _ok(_question_data(question), "Đã cập nhật trạng thái câu hỏi")
 
+    @app.patch("/api/questions/{question_id}")
+    async def update_question(
+        question_id: str, payload: UpdateQuestionRequest
+    ) -> JSONResponse:
+        changes: dict[str, Any] = {}
+        if payload.question is not None:
+            changes["question"] = payload.question
+        if payload.options is not None:
+            changes["options"] = [
+                {"id": label, "text": text}
+                for label, text in zip(("A", "B", "C", "D"), payload.options)
+            ]
+        if payload.correct_option_id is not None:
+            changes["correct_option_id"] = payload.correct_option_id
+        if payload.explanation is not None:
+            changes["explanation"] = payload.explanation
+        if payload.difficulty is not None:
+            changes["difficulty"] = payload.difficulty
+        if payload.bloom_level is not None:
+            changes["bloom_level"] = payload.bloom_level
+        if payload.evidence_quote is not None:
+            changes["evidence_quote"] = payload.evidence_quote
+
+        question = services.questions.update(question_id, changes)
+        return _ok(_question_data(question), "Đã cập nhật câu hỏi")
+
+    # ------------------------------------------------------------ exam flow
+
+    @app.post("/api/courses/{course_id}/exams", status_code=201)
+    async def create_exam(
+        course_id: str, payload: CreateExamRequest
+    ) -> JSONResponse:
+        """Generate a full-coverage exam and open its linear session.
+
+        The old ``/questions/generate`` endpoint remains for compatibility with
+        the question-bank flow. This endpoint is what the learner-facing exam
+        button calls: it samples the whole course, builds an easy -> hard Bloom
+        blueprint, auto-accepts questions that pass the quality gate, and opens
+        a session restricted to exactly those questions.
+        """
+        course = services.courses.get_course(course_id)
+        retriever = _get_retriever(app, services)
+        documents = services.courses.list_documents(course_id)
+        if not documents:
+            raise ApiError(
+                422,
+                "NO_CONTEXT",
+                "Hãy tải tài liệu lên môn học trước khi tạo đề kiểm tra",
+                {"course_id": course_id},
+            )
+
+        retrieval = await run_in_threadpool(
+            retriever.retrieve_fallback,
+            course_id=course_id,
+            top_k=MAX_EXAM_QUESTIONS,
+        )
+        chunks = list(retrieval.chunks)
+        if not chunks:
+            raise ApiError(
+                422,
+                "NO_CONTEXT",
+                "Chưa có đoạn tài liệu nào được lập chỉ mục cho môn học này",
+                {"course_id": course_id},
+            )
+
+        blueprint = build_exam_blueprint(
+            chunks, question_count=payload.question_count
+        )
+
+        existing = services.questions.list(course_id)
+        existing_ids = {question.id for question in existing}
+        existing_stems = [question.question for question in existing]
+        course_concepts = services.concepts.list(course_id)
+
+        accepted: list[TargetMCQuestion] = []
+        reused: list[TargetMCQuestion] = []
+        fallback: list[TargetMCQuestion] = []
+        rejected_count = 0
+        failed_batches: list[dict[str, object]] = []
+        generation_meta: dict[str, object] = {}
+        retried_slots = 0
+        recovered_slots = 0
+        # Top-ups are capped: they repair coverage, not replace the main batches.
+        max_topup_slots = 20
+
+        async def _generate_batch(
+            llm_client: LLMClient,
+            batch,
+            *,
+            target: str = "accepted",
+            ignore_bank_stems: bool = False,
+        ) -> None:
+            nonlocal rejected_count
+            batch_chunks = [slot.chunk for slot in batch]
+            # Source ids are assigned by ``assemble_context`` after deduping and
+            # re-sorting chunks, so the plan must resolve the real id per chunk
+            # instead of assuming input order.
+            context = assemble_context(batch_chunks)
+            source_by_chunk: dict[str, str] = {}
+            for source in context.sources:
+                source_by_chunk.setdefault(source.chunk_id, source.source_id)
+            plan = [
+                (
+                    slot.bloom_level,
+                    slot.difficulty,
+                    source_by_chunk.get(slot.chunk.chunk_id),
+                )
+                for slot in batch
+            ]
+            # A last-resort fallback may reuse a stem already in the bank: it is
+            # served in this exam only, never written back, so a hard-to-cover
+            # chunk cannot silently disappear from the exam. It still must not
+            # duplicate a question already served in this exam.
+            if ignore_bank_stems:
+                gate_stems = [
+                    question.question
+                    for question in [*accepted, *reused, *fallback]
+                ]
+            else:
+                gate_stems = existing_stems
+            outcome = await generate_validated_questions(
+                context,
+                course_name=course.name,
+                course_id=course_id,
+                bloom_level=batch[0].bloom_level,
+                difficulty=batch[0].difficulty,
+                llm_client=llm_client,
+                count=len(batch),
+                language=payload.language,
+                plan=plan,
+                status=QuestionStatus.ACCEPTED,
+                existing_stems=gate_stems,
+            )
+            tag_questions(outcome.quality.questions, course_concepts)
+            if target == "fallback":
+                # A fallback may duplicate a bank question on purpose, but it must
+                # not duplicate another question already served in this exam.
+                blocked_ids = {
+                    question.id
+                    for question in [*accepted, *reused, *fallback]
+                }
+            else:
+                blocked_ids = existing_ids
+            fresh = [
+                question
+                for question in outcome.quality.questions
+                if question.id not in blocked_ids
+            ]
+            if target == "fallback":
+                fallback.extend(fresh)
+            else:
+                accepted.extend(fresh)
+                existing_stems.extend(question.question for question in fresh)
+            existing_ids.update(question.id for question in fresh)
+            rejected_count += len(outcome.quality.rejected)
+            if ignore_bank_stems:
+                reasons = "; ".join(
+                    rejection.reason
+                    for rejection in outcome.quality.rejected[:3]
+                )
+                logger.warning(
+                    "exam fallback batch %s: raw=%s accepted=%s rejected=%s%s%s",
+                    batch[0].index,
+                    outcome.quality.raw_question_count,
+                    len(outcome.quality.questions),
+                    len(outcome.quality.rejected),
+                    f" ({reasons})" if reasons else "",
+                    (
+                        f" refusal={outcome.quality.refusal_reason[:160]}"
+                        if outcome.quality.refusal_reason
+                        else ""
+                    ),
+                )
+            if outcome.quality.rejected:
+                logger.info(
+                    "exam batch %s rejected %s/%s: %s",
+                    batch[0].index,
+                    len(outcome.quality.rejected),
+                    len(batch),
+                    "; ".join(
+                        rejection.reason
+                        for rejection in outcome.quality.rejected[:3]
+                    ),
+                )
+            if not generation_meta:
+                generation_meta.update(
+                    {
+                        "provider": outcome.generation.provider,
+                        "model": outcome.generation.model,
+                        "prompt_version": outcome.generation.prompt_version,
+                    }
+                )
+
+        def _covered_chunks() -> set[str]:
+            return {
+                ref.chunk_id
+                for question in [*accepted, *reused, *fallback]
+                for ref in question.source_refs
+                if ref.chunk_id
+            }
+
+        def _covered_tiers() -> set[BloomLevel]:
+            return {
+                question.bloom_level
+                for question in [*accepted, *reused, *fallback]
+            }
+
+        def _reuse_existing() -> None:
+            """Fill gaps from the course bank before asking the model again.
+
+            The bank already holds grounded questions from earlier exams. Reusing
+            one for a chunk/tier the new exam missed is cheaper and more reliable
+            than another LLM call, and it keeps every exam covering the material.
+            """
+            covered = _covered_chunks()
+            covered_tiers = _covered_tiers()
+            planned_chunk_ids = {slot.chunk.chunk_id for slot in blueprint.slots}
+            used_ids = {question.id for question in reused}
+            pool = [
+                question
+                for question in existing
+                if question.status == QuestionStatus.ACCEPTED
+            ]
+
+            for level in BloomLevel:
+                if level in covered_tiers:
+                    continue
+                for question in pool:
+                    if question.id in used_ids or question.bloom_level != level:
+                        continue
+                    reused.append(question)
+                    used_ids.add(question.id)
+                    covered_tiers.add(level)
+                    covered.update(
+                        ref.chunk_id for ref in question.source_refs if ref.chunk_id
+                    )
+                    break
+
+            for chunk_id in planned_chunk_ids:
+                if chunk_id in covered:
+                    continue
+                for question in pool:
+                    if question.id in used_ids:
+                        continue
+                    if any(
+                        ref.chunk_id == chunk_id for ref in question.source_refs
+                    ):
+                        reused.append(question)
+                        used_ids.add(question.id)
+                        covered.add(chunk_id)
+                        covered_tiers.add(question.bloom_level)
+                        break
+
+        def _topup_slots() -> list:
+            """Slots that repair a missing Bloom tier or an uncovered chunk."""
+            covered = _covered_chunks()
+            covered_tiers = _covered_tiers()
+            bloom_order = {level: index for index, level in enumerate(BloomLevel)}
+            candidates = []
+
+            # First one slot per untested Bloom tier, so "create" is not lost
+            # just because its question failed the gate.
+            for level in BloomLevel:
+                if level in covered_tiers:
+                    continue
+                for slot in blueprint.slots:
+                    if slot.bloom_level == level:
+                        candidates.append(slot)
+                        break
+
+            # Then the easiest slot for every chunk no accepted question cites.
+            easiest_by_chunk: dict[str, object] = {}
+            for slot in blueprint.slots:
+                current = easiest_by_chunk.get(slot.chunk.chunk_id)
+                if current is None or (
+                    bloom_order[slot.bloom_level]
+                    < bloom_order[current.bloom_level]
+                ):
+                    easiest_by_chunk[slot.chunk.chunk_id] = slot
+            for chunk_id, slot in easiest_by_chunk.items():
+                if chunk_id not in covered and slot not in candidates:
+                    candidates.append(slot)
+            return candidates
+
+        def _fallback_slots() -> list:
+            """Last-resort repair slots.
+
+            A chunk that still has no question is downgraded to a recall slot:
+            re-asking the same hard tier that already failed usually wastes a
+            call, while a simple question grounded in the chunk can still cover
+            it. Slots that only repair a missing Bloom tier keep their tier.
+            """
+            covered = _covered_chunks()
+            candidates = []
+            for slot in _topup_slots():
+                if slot.chunk.chunk_id in covered:
+                    candidates.append(slot)
+                    continue
+                candidates.append(
+                    ExamSlot(
+                        index=slot.index,
+                        bloom_level=BloomLevel.REMEMBER,
+                        difficulty=DifficultyLevel.EASY,
+                        chunk=slot.chunk,
+                    )
+                )
+            return candidates
+
+        async def _run_batches(llm_client: LLMClient) -> None:
+            nonlocal retried_slots, recovered_slots
+            for batch in blueprint.batches():
+                try:
+                    await _generate_batch(llm_client, batch)
+                except QualityGateError as exc:
+                    failed_batches.append(
+                        {"index": batch[0].index, "reason": str(exc)}
+                    )
+
+            # Reuse existing bank questions for gaps before spending more calls.
+            _reuse_existing()
+
+            # Two repair passes: a batch can recover several missing chunks at
+            # once, and one retry is enough to cover the leftovers that failed
+            # for a transient formatting reason.
+            for _ in range(2):
+                candidates = _topup_slots()
+                if not candidates or retried_slots >= max_topup_slots:
+                    break
+                for offset in range(0, len(candidates), 10):
+                    batch = candidates[offset : offset + 10]
+                    # Drop slots that an earlier repair batch already covered.
+                    covered = _covered_chunks()
+                    covered_tiers = _covered_tiers()
+                    batch = [
+                        slot
+                        for slot in batch
+                        if slot.chunk.chunk_id not in covered
+                        or slot.bloom_level not in covered_tiers
+                    ]
+                    if not batch or retried_slots >= max_topup_slots:
+                        break
+                    before = len(accepted)
+                    try:
+                        await _generate_batch(llm_client, batch)
+                    except QualityGateError as exc:
+                        failed_batches.append(
+                            {
+                                "index": batch[0].index,
+                                "reason": str(exc),
+                                "retry": True,
+                            }
+                        )
+                    retried_slots += len(batch)
+                    recovered_slots += max(0, len(accepted) - before)
+
+            # Last resort: if a chunk still has no question, generate one that may
+            # duplicate a bank stem. It is used in this exam only and is never
+            # stored, so coverage wins over the bank's stem-uniqueness rule.
+            planned_ids = {slot.chunk.chunk_id for slot in blueprint.slots}
+            logger.warning(
+                "exam repair start: covered=%s/%s tiers=%s candidates=%s",
+                len(_covered_chunks() & planned_ids),
+                len(planned_ids),
+                sorted(level.value for level in _covered_tiers()),
+                len(_fallback_slots()),
+            )
+            for _ in range(2):
+                candidates = _fallback_slots()
+                if not candidates:
+                    break
+                for offset in range(0, len(candidates), 10):
+                    batch = candidates[offset : offset + 10]
+                    covered = _covered_chunks()
+                    covered_tiers = _covered_tiers()
+                    batch = [
+                        slot
+                        for slot in batch
+                        if slot.chunk.chunk_id not in covered
+                        or slot.bloom_level not in covered_tiers
+                    ]
+                    if not batch:
+                        continue
+                    before = len(accepted) + len(fallback)
+                    try:
+                        await _generate_batch(
+                            llm_client,
+                            batch,
+                            target="fallback",
+                            ignore_bank_stems=True,
+                        )
+                    except QualityGateError as exc:
+                        failed_batches.append(
+                            {
+                                "index": batch[0].index,
+                                "reason": str(exc),
+                                "retry": True,
+                                "fallback": True,
+                            }
+                        )
+                    retried_slots += len(batch)
+                    recovered_slots += (
+                        len(accepted) + len(fallback) - before
+                    )
+
+        if services.llm_client is not None:
+            await _run_batches(services.llm_client)
+        else:
+            async with LLMClient.from_env() as llm_client:
+                await _run_batches(llm_client)
+
+        if len(accepted) + len(reused) + len(fallback) < 4:
+            raise ApiError(
+                502,
+                "EXAM_GENERATION_FAILED",
+                "Không sinh đủ câu hỏi hợp lệ để tạo đề kiểm tra",
+                {
+                    "planned": len(blueprint.slots),
+                    "accepted": len(accepted),
+                    "reused": len(reused),
+                    "fallback": len(fallback),
+                    "rejected": rejected_count,
+                    "failed_batches": failed_batches,
+                },
+            )
+
+        # Top-up batches can recover a lower tier after a higher one, so re-sort
+        # before storing: the linear session must stay easy -> hard end to end.
+        bloom_order = {level: index for index, level in enumerate(BloomLevel)}
+        difficulty_order = {
+            DifficultyLevel.EASY: 0,
+            DifficultyLevel.MEDIUM: 1,
+            DifficultyLevel.HARD: 2,
+        }
+
+        def _exam_sort_key(question: TargetMCQuestion) -> tuple[int, int]:
+            return (
+                bloom_order[question.bloom_level],
+                difficulty_order[question.difficulty],
+            )
+
+        accepted.sort(key=_exam_sort_key)
+
+        stored = services.questions.add_many(accepted)
+        exam_questions = sorted(
+            [*stored, *reused, *fallback], key=_exam_sort_key
+        )
+        session = services.learning.start_diagnostic(
+            course_id=course_id,
+            learner_id=payload.learner_id,
+            questions=exam_questions,
+            question_count=len(exam_questions),
+            strategy=LINEAR_STRATEGY,
+            question_ids=[question.id for question in exam_questions],
+        )
+
+        sampled_chunk_ids = {chunk.chunk_id for chunk in chunks}
+        used_chunk_ids = _covered_chunks() & sampled_chunk_ids
+        planned_chunk_ids = {slot.chunk.chunk_id for slot in blueprint.slots}
+        return _ok(
+            {
+                "session": session.model_dump(mode="json"),
+                "blueprint": blueprint.summary(),
+                "coverage": {
+                    "documents": len(documents),
+                    "chunks_sampled": len(chunks),
+                    "chunks_planned": len(planned_chunk_ids),
+                    "chunks_used": len(used_chunk_ids),
+                    "questions_planned": len(blueprint.slots),
+                    "questions_generated": len(stored),
+                    "questions_reused": len(reused),
+                    "questions_fallback": len(fallback),
+                    "questions_total": len(exam_questions),
+                    "rejected": rejected_count,
+                    "failed_batches": len(failed_batches),
+                    "retried_slots": retried_slots,
+                    "recovered_slots": recovered_slots,
+                },
+                "generation": generation_meta,
+            },
+            f"Đã tạo đề kiểm tra {len(exam_questions)} câu, từ dễ đến khó",
+            status_code=201,
+        )
+
     # --------------------------------------------------- adaptive diagnostic
 
     @app.post("/api/courses/{course_id}/diagnostics", status_code=201)
@@ -789,6 +1410,36 @@ def _upload_lock(app: FastAPI) -> asyncio.Lock:
     return current[1]
 
 
+def _retrieval_max_distance() -> float:
+    """Largest cosine distance accepted as a search hit.
+
+    The 0.45 default is calibrated for the Ollama ``embeddinggemma`` space.
+    Other embedding families (for example OpenAI's ``text-embedding-3-small``)
+    spread relevant pairs further apart, so deployments can raise the cutoff
+    with ``QUIZFORGE_RETRIEVAL_MAX_DISTANCE`` without editing code.
+    """
+    raw = os.getenv("QUIZFORGE_RETRIEVAL_MAX_DISTANCE", "").strip()
+    if not raw:
+        return DEFAULT_MAX_DISTANCE
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ApiError(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "QUIZFORGE_RETRIEVAL_MAX_DISTANCE phải là một số không âm",
+            {"value": raw},
+        ) from exc
+    if value < 0 or not math.isfinite(value):
+        raise ApiError(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "QUIZFORGE_RETRIEVAL_MAX_DISTANCE phải là một số không âm",
+            {"value": raw},
+        )
+    return value
+
+
 def _get_retriever(app: FastAPI, services: AppServices) -> CourseRetriever:
     """Return the injected retriever or lazily build the configured one."""
     if services.retriever is not None:
@@ -809,14 +1460,14 @@ def _get_retriever(app: FastAPI, services: AppServices) -> CourseRetriever:
                     {"reason": str(exc)},
                 ) from exc
             app.state.retriever_cache = CourseRetriever(
-                embedder=embedder, vector_store=store
+                embedder=embedder,
+                vector_store=store,
+                default_max_distance=_retrieval_max_distance(),
             )
         return app.state.retriever_cache
 
 
 def _register_cors(app: FastAPI) -> None:
-    import os
-
     origins = [
         origin.strip()
         for origin in os.getenv(
@@ -858,6 +1509,12 @@ def _register_error_handlers(app: FastAPI) -> None:
     async def handle_course_not_found(request, exc: CourseNotFoundError) -> JSONResponse:
         return _error_response(404, "COURSE_NOT_FOUND", str(exc))
 
+    @app.exception_handler(DocumentNotFoundInCatalogError)
+    async def handle_catalog_document_not_found(
+        request, exc: DocumentNotFoundInCatalogError
+    ) -> JSONResponse:
+        return _error_response(404, "DOCUMENT_NOT_FOUND", str(exc))
+
     @app.exception_handler(DuplicateDocumentError)
     async def handle_duplicate_document(request, exc: DuplicateDocumentError) -> JSONResponse:
         return _error_response(
@@ -878,6 +1535,12 @@ def _register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(DuplicateQuestionError)
     async def handle_duplicate_question(request, exc: DuplicateQuestionError) -> JSONResponse:
         return _error_response(409, "DUPLICATE_QUESTION", str(exc))
+
+    @app.exception_handler(QuestionNotEditableError)
+    async def handle_question_not_editable(
+        request, exc: QuestionNotEditableError
+    ) -> JSONResponse:
+        return _error_response(409, "QUESTION_NOT_EDITABLE", str(exc))
 
     @app.exception_handler(QuestionBankError)
     async def handle_question_bank_error(request, exc: QuestionBankError) -> JSONResponse:

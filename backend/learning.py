@@ -1,18 +1,21 @@
-"""Adaptive diagnostic and learner-profile service.
+"""Diagnostic exam and learner-profile service.
 
-The product flow is: upload material -> take a short adaptive entry test ->
-see a per-topic mastery profile -> get one concrete next action. This module
-owns the second and third steps. It is deliberately storage-agnostic and
-in-memory, like ``backend.catalog`` and ``backend.question_bank``, so the MVP
-can run end-to-end and a SQL repository can replace it later.
+The learner-facing flow is: upload material -> create one full-coverage exam
+(see ``backend.exam_plan``) -> answer it in easy->hard order -> see a profile
+by topic and by the six Bloom tiers. The older adaptive entry test remains as a
+second strategy for API compatibility. This module owns session serving,
+grading, and the profile. It is deliberately storage-agnostic and in-memory,
+like ``backend.catalog`` and ``backend.question_bank``, so the MVP can run
+end-to-end and a SQL repository can replace it later.
 
 Design choices (kept intentionally small for an MVP):
 
-* **Adaptive staircase, not a linear easy->hard list.** The first question is
-  medium. Each answer moves an ability estimate (a simple one-parameter
-  logistic update), and the next question targets the resulting difficulty.
-  Strong learners are not bored by five trivial questions; weak learners are
-  not scared off by a hard wall.
+* **Two strategies, one grading path.** ``linear`` serves a fixed exam ordered
+  easy->hard; ``adaptive`` keeps the original staircase for the legacy entry
+  test. Both share feedback, mastery and recommendations.
+* **Adaptive staircase.** The first question is medium. Each answer moves an
+  ability estimate (a simple one-parameter logistic update), and the next
+  question targets the resulting difficulty.
 * **Topic coverage first.** The next question comes from the topic with the
   fewest answers so far, so every main topic is sampled before a topic is
   revisited. Difficulty is used to break ties inside that topic.
@@ -22,26 +25,24 @@ Design choices (kept intentionally small for an MVP):
 * **The answer key never leaves the server before an answer.** Questions are
   serialized through ``DiagnosticQuestion``, which has no correct option or
   explanation. ``DiagnosticFeedback`` reveals them after submission.
-
-Topics are derived from ``TargetMCQuestion.concept_ids`` when a generated
-question carries them. When it does not, the Bloom level is used as the
-dimension name (Nhận biết/Thông hiểu/...). Concept ids are opaque hashes, so
-callers may inject a resolver that maps an id to the concept's display name;
-without it the id is humanised as a last-resort label.
+* **All six Bloom tiers are reported**, even tiers the exam never served, so
+  the learner can distinguish "not tested" from "tested and weak".
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Protocol, Sequence
 
 from backend.schemas import (
     BloomLevel,
+    CognitiveMastery,
     DiagnosticFeedback,
     DiagnosticProgress,
     DiagnosticQuestion,
@@ -64,7 +65,14 @@ MIN_DIAGNOSTIC_POOL = 4
 MIN_DIAGNOSTIC_QUESTIONS = 4
 DEFAULT_DIAGNOSTIC_QUESTIONS = 8
 MAX_DIAGNOSTIC_QUESTIONS = 12
+# A full-coverage exam is intentionally longer than the old 8-question probe:
+# it samples every indexed chunk once (up to the cap) so the result reflects the
+# whole document instead of a small medium-difficulty slice.
+MAX_EXAM_QUESTIONS = 60
 MAX_RECOMMENDED_QUESTIONS = 5
+
+LINEAR_STRATEGY = "linear"
+ADAPTIVE_STRATEGY = "adaptive"
 
 # Numeric positions and logistic centres for the three difficulty levels.
 _DIFFICULTY_ORDER = {
@@ -93,6 +101,10 @@ _BLOOM_TOPIC_NAMES = {
     BloomLevel.CREATE: "Sáng tạo",
 }
 
+_BLOOM_ORDER = {level: index for index, level in enumerate(BloomLevel)}
+
+logger = logging.getLogger(__name__)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -112,6 +124,104 @@ def _humanize_topic(topic: str) -> str:
 
 # Maps an opaque concept id to its display name, or ``None`` when unknown.
 ConceptNameResolver = Callable[[str], Optional[str]]
+
+
+class ProfileStore(Protocol):
+    """Minimal persistence interface for learner profiles.
+
+    Implementations receive/return plain JSON-compatible dicts so the learning
+    service never depends on a specific database driver.
+    """
+
+    def load(self, course_id: str, learner_id: str) -> Optional[dict[str, Any]]:
+        """Return a stored profile payload, or ``None`` when never assessed."""
+
+    def save(
+        self, course_id: str, learner_id: str, payload: dict[str, Any]
+    ) -> None:
+        """Insert or replace one learner profile."""
+
+
+def _profile_payload(state: "_ProfileState") -> dict[str, Any]:
+    return {
+        "learner_id": state.learner_id,
+        "course_id": state.course_id,
+        "ability": state.ability,
+        "answered": state.answered,
+        "correct": state.correct,
+        "sessions": state.sessions,
+        "topics": {
+            topic_id: {
+                "name": topic.name,
+                "attempts": topic.attempts,
+                "correct": topic.correct,
+                "mastery": topic.mastery,
+                "last_practiced_at": (
+                    topic.last_practiced_at.isoformat()
+                    if topic.last_practiced_at is not None
+                    else None
+                ),
+            }
+            for topic_id, topic in state.topics.items()
+        },
+        "cognitive": {
+            bloom.value: {
+                "attempts": stat.attempts,
+                "correct": stat.correct,
+                "mastery": stat.mastery,
+            }
+            for bloom, stat in state.bloom.items()
+        },
+        "updated_at": (
+            state.updated_at.isoformat() if state.updated_at is not None else None
+        ),
+    }
+
+
+def _profile_from_payload(payload: dict[str, Any]) -> "_ProfileState":
+    def _parse_datetime(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+
+    topics: dict[str, _TopicState] = {}
+    for topic_id, raw in (payload.get("topics") or {}).items():
+        if not isinstance(raw, dict):
+            continue
+        topics[str(topic_id)] = _TopicState(
+            name=str(raw.get("name") or topic_id),
+            attempts=int(raw.get("attempts") or 0),
+            correct=int(raw.get("correct") or 0),
+            mastery=float(raw.get("mastery", 0.5)),
+            last_practiced_at=_parse_datetime(raw.get("last_practiced_at")),
+        )
+    bloom: dict[BloomLevel, _BloomState] = {}
+    for raw_level, raw in (payload.get("cognitive") or {}).items():
+        try:
+            level = BloomLevel(str(raw_level))
+        except ValueError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        bloom[level] = _BloomState(
+            attempts=int(raw.get("attempts") or 0),
+            correct=int(raw.get("correct") or 0),
+            mastery=float(raw.get("mastery", 0.5)),
+        )
+    return _ProfileState(
+        learner_id=str(payload.get("learner_id") or "local-learner"),
+        course_id=str(payload.get("course_id") or ""),
+        ability=float(payload.get("ability", 0.5)),
+        answered=int(payload.get("answered") or 0),
+        correct=int(payload.get("correct") or 0),
+        sessions=int(payload.get("sessions") or 0),
+        topics=topics,
+        bloom=bloom,
+        updated_at=_parse_datetime(payload.get("updated_at")),
+    )
 
 
 def _topic_for(
@@ -226,6 +336,13 @@ class _TopicState:
 
 
 @dataclass
+class _BloomState:
+    attempts: int = 0
+    correct: int = 0
+    mastery: float = 0.5
+
+
+@dataclass
 class _ProfileState:
     learner_id: str
     course_id: str
@@ -234,6 +351,7 @@ class _ProfileState:
     correct: int = 0
     sessions: int = 0
     topics: dict[str, _TopicState] = field(default_factory=dict)
+    bloom: dict[BloomLevel, _BloomState] = field(default_factory=dict)
     updated_at: Optional[datetime] = None
 
 
@@ -246,11 +364,14 @@ class _SessionState:
     total_planned: int
     min_questions: int
     ability: float
+    strategy: str = ADAPTIVE_STRATEGY
     answered: int = 0
     correct: int = 0
     served: set[str] = field(default_factory=set)
     current: Optional[_PoolQuestion] = None
     topic_answers: dict[str, int] = field(default_factory=dict)
+    bloom_answers: dict[BloomLevel, int] = field(default_factory=dict)
+    bloom_correct: dict[BloomLevel, int] = field(default_factory=dict)
     started_at: datetime = field(default_factory=_utcnow)
     completed_at: Optional[datetime] = None
     feedback: Optional[DiagnosticFeedback] = None
@@ -263,17 +384,23 @@ class _SessionState:
 
 
 class LearningService:
-    """Thread-safe in-memory diagnostic sessions and learner profiles."""
+    """Thread-safe diagnostic sessions and learner profiles.
+
+    Sessions stay in memory (they are short-lived), while profiles can be
+    backed by a :class:`ProfileStore` so mastery survives a server restart.
+    """
 
     def __init__(
         self,
         *,
         concept_name_resolver: Optional[ConceptNameResolver] = None,
+        profile_store: Optional[ProfileStore] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._sessions: dict[str, _SessionState] = {}
         self._profiles: dict[tuple[str, str], _ProfileState] = {}
         self.concept_name_resolver = concept_name_resolver
+        self.profile_store = profile_store
 
     def _topic_label(self, topic_id: str, fallback: str) -> str:
         """Prefer the live concept name over a name snapshotted earlier."""
@@ -294,16 +421,46 @@ class LearningService:
         learner_id: str,
         questions: Sequence[TargetMCQuestion],
         question_count: int = DEFAULT_DIAGNOSTIC_QUESTIONS,
+        strategy: str = ADAPTIVE_STRATEGY,
+        question_ids: Optional[Sequence[str]] = None,
     ) -> DiagnosticSession:
-        """Create a session and serve the first question."""
+        """Create a session and serve the first question.
+
+        ``strategy="adaptive"`` keeps the original staircase behaviour.
+        ``strategy="linear"`` serves a fixed exam ordered easy -> hard and is
+        used by the full-coverage exam flow. ``question_ids`` narrows the pool
+        to exactly one generated exam instead of mixing every historical
+        question in the course.
+        """
+        if strategy not in {ADAPTIVE_STRATEGY, LINEAR_STRATEGY}:
+            raise ValueError(f"unknown diagnostic strategy {strategy!r}")
+        if question_ids is not None:
+            wanted = {question_id for question_id in question_ids if question_id}
+            questions = [
+                question for question in questions if question.id in wanted
+            ]
+
         pool = _build_pool(questions, self.concept_name_resolver)
         if len(pool) < MIN_DIAGNOSTIC_POOL:
             raise DiagnosticNotReadyError(len(pool), MIN_DIAGNOSTIC_POOL)
 
+        if strategy == LINEAR_STRATEGY:
+            pool.sort(
+                key=lambda item: (
+                    _DIFFICULTY_ORDER[item.question.difficulty],
+                    _BLOOM_ORDER[item.question.bloom_level],
+                    item.question.created_at,
+                    item.question.id,
+                )
+            )
+            max_questions = MAX_EXAM_QUESTIONS
+        else:
+            max_questions = MAX_DIAGNOSTIC_QUESTIONS
+
         total_planned = min(
             len(pool),
             max(MIN_DIAGNOSTIC_QUESTIONS, question_count),
-            MAX_DIAGNOSTIC_QUESTIONS,
+            max_questions,
         )
         with self._lock:
             profile = self._ensure_profile(course_id, learner_id)
@@ -315,6 +472,7 @@ class LearningService:
                 total_planned=total_planned,
                 min_questions=min(MIN_DIAGNOSTIC_QUESTIONS, total_planned),
                 ability=profile.ability,
+                strategy=strategy,
             )
             first = self._select_next(session)
             if first is None:  # pragma: no cover - pool size is checked above
@@ -360,6 +518,13 @@ class LearningService:
             session.topic_answers[current.topic_id] = (
                 session.topic_answers.get(current.topic_id, 0) + 1
             )
+            session.bloom_answers[current.question.bloom_level] = (
+                session.bloom_answers.get(current.question.bloom_level, 0) + 1
+            )
+            if is_correct:
+                session.bloom_correct[current.question.bloom_level] = (
+                    session.bloom_correct.get(current.question.bloom_level, 0) + 1
+                )
             session.ability = self._updated_ability(
                 session.ability, current.question.difficulty, is_correct
             )
@@ -396,6 +561,7 @@ class LearningService:
                 session.current = next_question
                 session.served.add(next_question.question.id)
 
+            self._save_profile(profile)
             return self._to_session(session)
 
     def get_session(self, session_id: str) -> DiagnosticSession:
@@ -417,7 +583,7 @@ class LearningService:
         """Return the cumulative profile for one learner in one course."""
         pool = _build_pool(questions, self.concept_name_resolver)
         with self._lock:
-            state = self._profiles.get((course_id, learner_id))
+            state = self._lookup_profile(course_id, learner_id)
 
         topic_names = {item.topic_id: item.topic_name for item in pool}
         if state is not None:
@@ -459,6 +625,7 @@ class LearningService:
             assessed_topics=len(assessed),
             total_topics=len(topics),
         )
+        cognitive = self._profile_cognitive(state)
         return LearnerProfile(
             course_id=course_id,
             learner_id=learner_id,
@@ -469,6 +636,8 @@ class LearningService:
             sessions=state.sessions if state is not None else 0,
             answered=answered,
             topics=topics,
+            cognitive=cognitive,
+            cognitive_level=_cognitive_level(cognitive),
             weakest_topic=weakest,
             recommendation=_recommend(topics, pool, ability=ability),
             updated_at=state.updated_at if state is not None else None,
@@ -484,6 +653,10 @@ class LearningService:
         ]
         if not available:
             return None
+
+        # A linear exam is already ordered easy -> hard by Bloom tier.
+        if session.strategy == LINEAR_STRATEGY:
+            return available[0]
 
         # Coverage first: always sample the least-answered topic.
         min_answers = min(
@@ -524,13 +697,45 @@ class LearningService:
 
     # ------------------------------------------------------------- profiles
 
-    def _ensure_profile(self, course_id: str, learner_id: str) -> _ProfileState:
+    def _lookup_profile(
+        self, course_id: str, learner_id: str
+    ) -> Optional[_ProfileState]:
+        """Return the cached profile, loading it from the store at most once."""
         key = (course_id, learner_id)
         state = self._profiles.get(key)
+        if state is not None:
+            return state
+        if self.profile_store is None:
+            return None
+        payload = self.profile_store.load(course_id, learner_id)
+        if payload is None:
+            return None
+        state = _profile_from_payload(payload)
+        self._profiles[key] = state
+        return state
+
+    def _ensure_profile(self, course_id: str, learner_id: str) -> _ProfileState:
+        state = self._lookup_profile(course_id, learner_id)
         if state is None:
             state = _ProfileState(learner_id=learner_id, course_id=course_id)
-            self._profiles[key] = state
+            self._profiles[(course_id, learner_id)] = state
         return state
+
+    def _save_profile(self, state: _ProfileState) -> None:
+        """Persist the profile; a storage hiccup must not fail the answer."""
+        if self.profile_store is None:
+            return
+        try:
+            self.profile_store.save(
+                state.course_id, state.learner_id, _profile_payload(state)
+            )
+        except Exception:  # pragma: no cover - depends on the backing store
+            logger.warning(
+                "could not persist profile for course %s learner %s",
+                state.course_id,
+                state.learner_id,
+                exc_info=True,
+            )
 
     def _apply_answer(
         self,
@@ -555,6 +760,18 @@ class LearningService:
             4,
         )
         topic.last_practiced_at = answered_at
+
+        bloom = profile.bloom.get(item.question.bloom_level)
+        if bloom is None:
+            bloom = _BloomState()
+            profile.bloom[item.question.bloom_level] = bloom
+        bloom.attempts += 1
+        if is_correct:
+            bloom.correct += 1
+        bloom.mastery = round(
+            _MASTERY_OLD_WEIGHT * bloom.mastery + _MASTERY_NEW_WEIGHT * score,
+            4,
+        )
 
         profile.answered += 1
         if is_correct:
@@ -588,6 +805,41 @@ class LearningService:
             last_practiced_at=topic.last_practiced_at,
         )
 
+    def _profile_cognitive(
+        self, state: Optional[_ProfileState]
+    ) -> list[CognitiveMastery]:
+        if state is None:
+            return []
+        breakdown: list[CognitiveMastery] = []
+        for level in BloomLevel:
+            stat = state.bloom.get(level)
+            if stat is None or stat.attempts <= 0:
+                # Keep all six tiers visible so the learner can see which
+                # levels were never tested instead of silently losing a row.
+                breakdown.append(
+                    CognitiveMastery(
+                        bloom_level=level,
+                        name=_BLOOM_TOPIC_NAMES[level],
+                        attempts=0,
+                        correct=0,
+                        mastery=0.0,
+                        level=LearnerLevel.UNKNOWN,
+                    )
+                )
+                continue
+            breakdown.append(
+                CognitiveMastery(
+                    bloom_level=level,
+                    name=_BLOOM_TOPIC_NAMES[level],
+                    attempts=stat.attempts,
+                    correct=stat.correct,
+                    mastery=round(stat.mastery, 4),
+                    level=_level_for_mastery(stat.mastery, stat.attempts),
+                )
+            )
+        breakdown.sort(key=lambda item: _BLOOM_ORDER[item.bloom_level])
+        return breakdown
+
     def _complete(
         self,
         session: _SessionState,
@@ -612,6 +864,36 @@ class LearningService:
             assessed_topics=len(topics),
             total_topics=len({item.topic_id for item in session.pool}),
         )
+        cognitive: list[CognitiveMastery] = []
+        for level in BloomLevel:
+            attempts = session.bloom_answers.get(level, 0)
+            if attempts <= 0:
+                # A tier can be missing from the served pool (for example when
+                # every generated "create" question failed the quality gate).
+                # Report it as untested instead of dropping it from the result.
+                cognitive.append(
+                    CognitiveMastery(
+                        bloom_level=level,
+                        name=_BLOOM_TOPIC_NAMES[level],
+                        attempts=0,
+                        correct=0,
+                        mastery=0.0,
+                        level=LearnerLevel.UNKNOWN,
+                    )
+                )
+                continue
+            correct = session.bloom_correct.get(level, 0)
+            mastery = round(correct / attempts, 4)
+            cognitive.append(
+                CognitiveMastery(
+                    bloom_level=level,
+                    name=_BLOOM_TOPIC_NAMES[level],
+                    attempts=attempts,
+                    correct=correct,
+                    mastery=mastery,
+                    level=_level_for_mastery(mastery, attempts),
+                )
+            )
         result = DiagnosticResult(
             session_id=session.session_id,
             course_id=session.course_id,
@@ -622,6 +904,8 @@ class LearningService:
             correct=session.correct,
             level=_level_for_ability(profile.ability),
             topics=topics,
+            cognitive=cognitive,
+            cognitive_level=_cognitive_level(cognitive),
             weakest_topic=topics[0] if topics else None,
             recommendation=_recommend(topics, session.pool, ability=profile.ability),
             completed_at=completed_at,
@@ -717,13 +1001,30 @@ def _confidence(
     return round(0.6 * progress + 0.4 * coverage, 2)
 
 
+def _cognitive_level(
+    breakdown: Sequence[CognitiveMastery],
+) -> Optional[BloomLevel]:
+    """Highest Bloom tier the learner handles at a passing rate.
+
+    A tier counts as mastered at 60% accuracy. When no tier reaches that bar,
+    the lowest attempted tier is still a more honest label than ``None``.
+    """
+    attempted = [item for item in breakdown if item.attempts > 0]
+    if not attempted:
+        return None
+    mastered = [item for item in attempted if item.mastery >= 0.60]
+    if not mastered:
+        return min(attempted, key=lambda item: _BLOOM_ORDER[item.bloom_level]).bloom_level
+    return max(mastered, key=lambda item: _BLOOM_ORDER[item.bloom_level]).bloom_level
+
+
 def _start_recommendation() -> Recommendation:
     return Recommendation(
         action=RecommendationAction.START_DIAGNOSTIC,
         title="Làm bài kiểm tra đầu vào",
         reason=(
-            "Chưa có dữ liệu năng lực cho học phần này. Bài kiểm tra 8 câu "
-            "sẽ xác định chủ đề mạnh/yếu trong khoảng 5 phút."
+            "Chưa có dữ liệu năng lực cho học phần này. Tạo một đề phủ toàn "
+            "bộ tài liệu để xác định mức nhận thức và chủ đề mạnh/yếu."
         ),
     )
 

@@ -99,6 +99,25 @@ def test_add_many_is_atomic():
     assert bank.list("course-1")[0].id == "q_1"
 
 
+def test_add_many_rejects_duplicates_inside_the_batch():
+    bank = InMemoryQuestionBank()
+    with pytest.raises(DuplicateQuestionError):
+        bank.add_many(
+            [
+                make_question(question_id="q_1"),
+                make_question(question_id="q_1", stem="Câu khác đủ dài?"),
+            ]
+        )
+    with pytest.raises(DuplicateQuestionError):
+        bank.add_many(
+            [
+                make_question(question_id="q_1"),
+                make_question(question_id="q_2"),
+            ]
+        )
+    assert len(bank) == 0
+
+
 def test_list_filters_by_course_and_status():
     bank = InMemoryQuestionBank(
         [

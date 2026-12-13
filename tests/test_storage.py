@@ -1,0 +1,263 @@
+"""SQLite repositories: persistence, uniqueness rules and review semantics."""
+
+import pytest
+
+from backend.catalog import (
+    CourseNotFoundError,
+    DocumentNotFoundInCatalogError,
+    DuplicateDocumentError,
+)
+from backend.concepts import ConceptConflictError
+from backend.learning import LearningService
+from backend.question_bank import (
+    DuplicateQuestionError,
+    QuestionNotEditableError,
+    QuestionNotFoundError,
+)
+from backend.schemas import (
+    DocumentChunk,
+    QuestionStatus,
+    TargetMCQuestion,
+)
+from backend.storage import (
+    SqliteConceptCatalog,
+    SqliteCourseCatalog,
+    SqliteDatabase,
+    SqliteProfileStore,
+    SqliteQuestionBank,
+)
+
+SHA = "ab" * 32
+
+
+def make_question(question_id, course_id, *, stem=None, correct="A"):
+    stem = stem or f"Câu hỏi {question_id} về cấu trúc dữ liệu?"
+    return TargetMCQuestion(
+        id=question_id,
+        course_id=course_id,
+        question=stem,
+        options=[
+            {"id": "A", "text": f"Phương án A của {question_id}"},
+            {"id": "B", "text": f"Phương án B của {question_id}"},
+            {"id": "C", "text": f"Phương án C của {question_id}"},
+            {"id": "D", "text": f"Phương án D của {question_id}"},
+        ],
+        correct_option_id=correct,
+        explanation=f"Giải thích cho câu {question_id}, đủ dài để hợp lệ.",
+        source_refs=[
+            {
+                "doc_id": "doc-1",
+                "file_name": "lesson.pdf",
+                "snippet": "đoạn trích nguồn",
+            }
+        ],
+        concept_ids=["concept_a"],
+    )
+
+
+def test_courses_and_documents_survive_reopen(tmp_path):
+    path = tmp_path / "quizforge.db"
+
+    db = SqliteDatabase(path)
+    catalog = SqliteCourseCatalog(db)
+    course = catalog.create_course("Cấu trúc dữ liệu", "Môn mẫu")
+    document = catalog.register_document(
+        course_id=course.id,
+        file_name="lesson.pdf",
+        sha256=SHA.upper(),
+        page_count=3,
+        chunk_count=7,
+    )
+    db.close()
+
+    db = SqliteDatabase(path)
+    catalog = SqliteCourseCatalog(db)
+
+    assert [item.id for item in catalog.list_courses()] == [course.id]
+    stored = catalog.list_documents(course.id)
+    assert [item.doc_id for item in stored] == [document.doc_id]
+    assert stored[0].sha256 == SHA
+    assert stored[0].page_count == 3
+    assert catalog.find_document_by_hash(course.id, SHA) is not None
+
+    with pytest.raises(DuplicateDocumentError):
+        catalog.register_document(
+            course_id=course.id,
+            file_name="copy.pdf",
+            sha256=SHA,
+            page_count=3,
+            chunk_count=7,
+        )
+
+    deleted = catalog.delete_document(course.id, document.doc_id)
+    assert deleted.doc_id == document.doc_id
+    assert catalog.list_documents(course.id) == []
+    # The hash is free again, so the same file can be re-uploaded.
+    catalog.register_document(
+        course_id=course.id,
+        file_name="lesson.pdf",
+        sha256=SHA,
+        page_count=3,
+        chunk_count=7,
+    )
+
+    with pytest.raises(DocumentNotFoundInCatalogError):
+        catalog.delete_document(course.id, "doc_missing")
+    with pytest.raises(CourseNotFoundError):
+        catalog.list_documents("course_missing")
+    db.close()
+
+
+def test_questions_survive_reopen_with_review_and_edits(tmp_path):
+    path = tmp_path / "quizforge.db"
+    course_id = "course_1"
+
+    db = SqliteDatabase(path)
+    bank = SqliteQuestionBank(db)
+    first = make_question("q_1", course_id)
+    second = make_question("q_2", course_id)
+    bank.add_many([first, second])
+
+    with pytest.raises(DuplicateQuestionError):
+        bank.add(make_question("q_3", course_id, stem=first.question))
+    with pytest.raises(QuestionNotFoundError):
+        bank.get("q_missing")
+
+    bank.review("q_1", "accepted")
+    edited = bank.update(
+        "q_2",
+        {
+            "question": "Câu hỏi đã được giảng viên sửa lại cho rõ nghĩa?",
+            "options": ["Một", "Hai", "Ba", "Bốn"],
+            "correct_option_id": "C",
+            "explanation": "Giải thích mới sau khi sửa, vẫn đủ dài.",
+        },
+    )
+    assert edited.correct_option_id == "C"
+    db.close()
+
+    db = SqliteDatabase(path)
+    bank = SqliteQuestionBank(db)
+
+    assert len(bank) == 2
+    assert bank.get("q_1").status == QuestionStatus.ACCEPTED
+    stored = bank.get("q_2")
+    assert stored.question.startswith("Câu hỏi đã được")
+    assert [option.text for option in stored.options] == ["Một", "Hai", "Ba", "Bốn"]
+    assert stored.correct_option_id == "C"
+    assert bank.get("q_2").status == QuestionStatus.DRAFT
+
+    with pytest.raises(QuestionNotEditableError):
+        bank.update("q_1", {"question": "Đổi câu đã duyệt?"})
+    with pytest.raises(DuplicateQuestionError):
+        bank.update("q_2", {"question": first.question})
+
+    assert bank.stems(course_id) == [first.question, stored.question]
+    db.close()
+
+
+def test_sqlite_add_many_is_atomic_even_for_in_batch_duplicates(tmp_path):
+    db = SqliteDatabase(tmp_path / "quizforge.db")
+    bank = SqliteQuestionBank(db)
+
+    with pytest.raises(DuplicateQuestionError):
+        bank.add_many(
+            [
+                make_question("q_1", "course_1"),
+                make_question("q_1", "course_1", stem="Câu khác đủ dài để hợp lệ?"),
+            ]
+        )
+    with pytest.raises(DuplicateQuestionError):
+        bank.add_many(
+            [
+                make_question("q_1", "course_1"),
+                make_question("q_2", "course_1", stem="Câu hỏi q_1 về cấu trúc dữ liệu?"),
+            ]
+        )
+
+    assert len(bank) == 0
+    db.close()
+
+
+def test_concepts_survive_reopen_and_forget_deleted_documents(tmp_path):
+    path = tmp_path / "quizforge.db"
+    course_id = "course_1"
+
+    db = SqliteDatabase(path)
+    catalog = SqliteConceptCatalog(db)
+    chunks = [
+        DocumentChunk(
+            chunk_id="chunk-1",
+            doc_id="doc-1",
+            course_id=course_id,
+            file_name="lesson.txt",
+            page=None,
+            content=(
+                ("Cây nhị phân tìm kiếm cho phép tìm nhanh. " * 3)
+                + ("Sắp xếp nhanh chia mảng thành hai phần. " * 3)
+            ),
+            chunk_index=0,
+        )
+    ]
+    concepts = catalog.add_extracted(course_id, chunks)
+    assert len(concepts) >= 2
+    target = next(
+        item for item in concepts if "sắp xếp nhanh" in item.name.casefold()
+    )
+    renamed = catalog.update(
+        target.concept_id, name="Sắp xếp nhanh (quicksort)", aliases=["QS"]
+    )
+    assert renamed.aliases == ("QS",)
+    db.close()
+
+    db = SqliteDatabase(path)
+    catalog = SqliteConceptCatalog(db)
+    assert catalog.count(course_id) >= 2
+    assert catalog.get(target.concept_id).name == "Sắp xếp nhanh (quicksort)"
+
+    other = next(
+        item for item in catalog.list(course_id) if item.concept_id != target.concept_id
+    )
+    with pytest.raises(ConceptConflictError):
+        catalog.update(other.concept_id, name="Sắp xếp nhanh (quicksort)")
+
+    catalog.remove_document(course_id, "doc-1")
+    assert catalog.list(course_id) == []
+    db.close()
+
+
+def test_learner_profile_survives_service_restart(tmp_path):
+    path = tmp_path / "quizforge.db"
+    course_id = "course_1"
+    questions = [make_question(f"q_{index}", course_id) for index in range(4)]
+
+    db = SqliteDatabase(path)
+    store = SqliteProfileStore(db)
+    service = LearningService(profile_store=store)
+    session = service.start_diagnostic(
+        course_id=course_id,
+        learner_id="sv-01",
+        questions=questions,
+        question_count=4,
+    )
+
+    current = next(item for item in questions if item.id == session.question.id)
+    service.answer(
+        session_id=session.session_id,
+        question_id=current.id,
+        selected_option_id=current.correct_option_id,
+    )
+    db.close()
+
+    db = SqliteDatabase(path)
+    restarted = LearningService(profile_store=SqliteProfileStore(db))
+    profile = restarted.profile(
+        course_id=course_id, learner_id="sv-01", questions=questions
+    )
+
+    assert profile.assessed is True
+    assert profile.answered == 1
+    assert profile.topics[0].attempts == 1
+    assert profile.topics[0].correct == 1
+    assert profile.updated_at is not None
+    db.close()

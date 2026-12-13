@@ -7,6 +7,7 @@ from backend.embeddings import (
     EmbeddingError,
     GeminiEmbeddingProvider,
     OllamaEmbeddingProvider,
+    OpenAIEmbeddingProvider,
     create_embedding_provider,
 )
 
@@ -226,3 +227,136 @@ def test_unique_with_positions_preserves_alignment():
 
     assert unique == ["a", "b", "c"]
     assert positions == [0, 1, 0, 2, 1]
+
+
+# --------------------------------------------------------------------------- #
+# OpenAI-compatible embeddings (OpenAI, XAH, DeepSeek gateways, ...)
+# --------------------------------------------------------------------------- #
+
+
+def openai_provider(handler, **kwargs):
+    return OpenAIEmbeddingProvider(
+        api_key="test-key",
+        base_url="https://api.xah.io/v1",
+        transport=httpx.MockTransport(handler),
+        backoff_base_seconds=0.0,
+        **kwargs,
+    )
+
+
+def test_openai_embedding_request_shape_and_index_order():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(
+            (str(request.url), request.headers.get("authorization"), body)
+        )
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": 1, "embedding": [4.0, 0.0]},
+                    {"index": 0, "embedding": [2.0, 0.0]},
+                ],
+                "model": "text-embedding-3-small",
+            },
+        )
+
+    provider = openai_provider(handler)
+
+    assert provider.embed_documents(["aa", "bbbb"]) == [[2.0, 0.0], [4.0, 0.0]]
+    url, authorization, body = seen[0]
+    assert url == "https://api.xah.io/v1/embeddings"
+    assert authorization == "Bearer test-key"
+    assert body == {"model": "text-embedding-3-small", "input": ["aa", "bbbb"]}
+    assert provider.model_name == "openai:text-embedding-3-small"
+
+
+def test_openai_embedding_deduplicates_document_texts():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body["input"])
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": index, "embedding": [float(len(text))]}
+                    for index, text in enumerate(body["input"])
+                ]
+            },
+        )
+
+    provider = openai_provider(handler)
+
+    vectors = provider.embed_documents(["aa", "bbbb", "aa"])
+
+    assert seen == [["aa", "bbbb"]]
+    assert vectors == [[2.0], [4.0], [2.0]]
+
+
+def test_openai_embedding_query_uses_a_single_input():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body["input"])
+        return httpx.Response(
+            200, json={"data": [{"index": 0, "embedding": [0.1, 0.2]}]}
+        )
+
+    assert openai_provider(handler).embed_query("câu hỏi") == [0.1, 0.2]
+    assert seen == [["câu hỏi"]]
+
+
+def test_openai_embedding_retries_429_then_succeeds():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) < 3:
+            return httpx.Response(429, text="rate limited")
+        return httpx.Response(
+            200, json={"data": [{"index": 0, "embedding": [0.5]}]}
+        )
+
+    assert openai_provider(handler).embed_documents(["x"]) == [[0.5]]
+    assert len(calls) == 3
+
+
+def test_openai_embedding_reports_http_error_body():
+    def handler(request):
+        return httpx.Response(400, text="input exceeds the context window")
+
+    with pytest.raises(EmbeddingError, match="context window"):
+        openai_provider(handler).embed_documents(["x"])
+
+
+def test_openai_embedding_requires_a_key(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    provider = OpenAIEmbeddingProvider(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"data": []})
+        )
+    )
+
+    with pytest.raises(EmbeddingError, match="OPENAI_API_KEY"):
+        provider.embed_query("x")
+
+
+def test_openai_embedding_settings_come_from_env(monkeypatch):
+    monkeypatch.setenv("QUIZFORGE_EMBEDDING_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_API_BASE_URL", "https://api.xah.io/v1")
+    monkeypatch.setenv("QUIZFORGE_EMBEDDING_MODEL", "text-embedding-3-small")
+    monkeypatch.setenv("QUIZFORGE_EMBEDDING_BATCH_SIZE", "8")
+
+    provider = create_embedding_provider()
+
+    assert isinstance(provider, OpenAIEmbeddingProvider)
+    assert provider.api_key == "sk-test"
+    assert provider.base_url == "https://api.xah.io/v1"
+    assert provider.model == "text-embedding-3-small"
+    assert provider.batch_size == 8

@@ -363,6 +363,166 @@ class GeminiEmbeddingProvider:
             return vec
 
 
+@dataclass(frozen=True)
+class OpenAIEmbeddingProvider:
+    """Embedding adapter for OpenAI-compatible ``POST /embeddings`` APIs.
+
+    OpenAI, XAH, DeepSeek-compatible gateways and many other providers expose
+    the same request shape, so one adapter covers them all. The API key is
+    resolved lazily at call time, which keeps the dataclass usable in tests and
+    configuration inspection without credentials.
+    """
+
+    model: str = "text-embedding-3-small"
+    api_key: Optional[str] = None
+    base_url: str = "https://api.openai.com/v1"
+    batch_size: int = 64
+    timeout_seconds: float = 60.0
+    max_retries: int = 3
+    backoff_base_seconds: float = 1.0
+    backoff_max_seconds: float = 8.0
+    # Test hook (e.g. ``httpx.MockTransport``); not part of equality or repr.
+    transport: Any = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.model.strip():
+            raise ValueError("OpenAI embedding model must not be empty.")
+        if self.batch_size < 1:
+            raise ValueError("Embedding batch_size must be at least 1.")
+        if self.timeout_seconds <= 0:
+            raise ValueError("Embedding timeout_seconds must be positive.")
+        if self.max_retries < 0:
+            raise ValueError("Embedding max_retries must be zero or positive.")
+        if self.backoff_base_seconds < 0 or self.backoff_max_seconds < 0:
+            raise ValueError("Embedding backoff values must be zero or positive.")
+        if self.backoff_max_seconds < self.backoff_base_seconds:
+            raise ValueError(
+                "Embedding backoff_max_seconds must be >= backoff_base_seconds."
+            )
+
+    @property
+    def model_name(self) -> str:
+        # The provider namespace keeps OpenAI-compatible vectors separate from
+        # Ollama/Gemini collections even when the model name is identical.
+        return f"openai:{self.model}"
+
+    def _client(self) -> httpx.Client:
+        return httpx.Client(timeout=self.timeout_seconds, transport=self.transport)
+
+    def _api_key(self) -> str:
+        key = self.api_key or os.getenv("OPENAI_API_KEY")
+        if not key:
+            raise EmbeddingError(
+                "OPENAI_API_KEY is required for the OpenAI-compatible embedding provider"
+            )
+        return key
+
+    def _sleep_before_retry(
+        self, attempt: int, response: Optional[httpx.Response]
+    ) -> None:
+        delay = min(
+            self.backoff_base_seconds * (2**attempt), self.backoff_max_seconds
+        )
+        if response is not None:
+            retry_after = response.headers.get("retry-after")
+            if retry_after:
+                try:
+                    delay = max(delay, float(retry_after))
+                except ValueError:
+                    pass
+        if delay > 0:
+            time.sleep(delay)
+
+    def _post_json(
+        self,
+        client: httpx.Client,
+        url: str,
+        body: dict,
+        headers: dict[str, str],
+    ) -> dict:
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = client.post(url, json=body, headers=headers)
+                retryable = response.status_code == 429 or response.status_code >= 500
+                if retryable and attempt < self.max_retries:
+                    self._sleep_before_retry(attempt, response)
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except httpx.TransportError:
+                if attempt >= self.max_retries:
+                    raise
+                self._sleep_before_retry(attempt, None)
+        raise AssertionError("retry loop exhausted without a result")
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        if any(not text.strip() for text in texts):
+            raise ValueError("Embedding input text must not be empty.")
+        # Same dedupe as the Ollama provider: repeated chunk text is embedded
+        # once per call, then fanned back out to its original positions.
+        unique_texts, positions = _unique_with_positions(list(texts))
+        vectors = self._embed(unique_texts)
+        return [vectors[position] for position in positions]
+
+    def embed_query(self, text: str) -> list[float]:
+        if not text.strip():
+            raise ValueError("Embedding query must not be empty.")
+        return self._embed([text])[0]
+
+    def _embed(self, texts: Sequence[str]) -> list[list[float]]:
+        key = self._api_key()
+        url = f"{self.base_url.rstrip('/')}/embeddings"
+        headers = {"Authorization": f"Bearer {key}"}
+        vectors: list[list[float]] = []
+        with self._client() as client:
+            for offset in range(0, len(texts), self.batch_size):
+                batch = list(texts[offset : offset + self.batch_size])
+                body = {"model": self.model, "input": batch}
+                try:
+                    data = self._post_json(client, url, body, headers)
+                except httpx.HTTPStatusError as exc:
+                    # Surface the provider's explanation (unknown model, input
+                    # too long, quota, ...) instead of only "400 Bad Request".
+                    details = (exc.response.text or "").strip()[: _ERROR_BODY_LIMIT]
+                    message = (
+                        f"HTTP {exc.response.status_code}: {details}"
+                        if details
+                        else str(exc)
+                    )
+                    raise EmbeddingError(
+                        f"OpenAI-compatible embedding failed: {message}"
+                    ) from exc
+                except Exception as exc:
+                    raise EmbeddingError(
+                        f"OpenAI-compatible embedding failed: {exc}"
+                    ) from exc
+
+                raw = data.get("data") or []
+                if not isinstance(raw, list):
+                    raise EmbeddingError(
+                        "OpenAI-compatible provider returned an invalid embedding list."
+                    )
+                # The API promises ``index`` per input; sort defensively so a
+                # provider that reorders results cannot misalign vectors.
+                def _index(item: dict) -> int:
+                    value = item.get("index")
+                    return (
+                        value
+                        if isinstance(value, int) and not isinstance(value, bool)
+                        else 0
+                    )
+
+                ordered = sorted(
+                    (item for item in raw if isinstance(item, dict)),
+                    key=_index,
+                )
+                vectors.extend(item.get("embedding") for item in ordered)
+
+        return _validated_vectors(vectors, len(texts))
+
+
 def _env_number(name: str, default: str, cast: type) -> Any:
     raw = os.getenv(name, default).strip()
     try:
@@ -377,7 +537,7 @@ def _env_optional_text(name: str) -> str | None:
 
 
 def create_embedding_provider() -> EmbeddingProvider:
-    """Build the configured provider (gemini or ollama)."""
+    """Build the configured provider (gemini, ollama or openai)."""
     provider_name = os.getenv("QUIZFORGE_EMBEDDING_PROVIDER", "ollama").strip().lower()
     if provider_name == "gemini":
         return GeminiEmbeddingProvider(
@@ -393,9 +553,34 @@ def create_embedding_provider() -> EmbeddingProvider:
                 "QUIZFORGE_EMBEDDING_BACKOFF_MAX_SECONDS", "8.0", float
             ),
         )
+    if provider_name == "openai":
+        return OpenAIEmbeddingProvider(
+            model=os.getenv(
+                "QUIZFORGE_EMBEDDING_MODEL", "text-embedding-3-small"
+            ).strip(),
+            api_key=(
+                os.getenv("QUIZFORGE_EMBEDDING_API_KEY")
+                or os.getenv("OPENAI_API_KEY")
+            ),
+            base_url=(
+                os.getenv("QUIZFORGE_OPENAI_EMBEDDING_BASE_URL")
+                or os.getenv("OPENAI_API_BASE_URL")
+                or "https://api.openai.com/v1"
+            ).strip(),
+            batch_size=_env_number("QUIZFORGE_EMBEDDING_BATCH_SIZE", "64", int),
+            timeout_seconds=_env_number("QUIZFORGE_EMBEDDING_TIMEOUT_SECONDS", "60", float),
+            max_retries=_env_number("QUIZFORGE_EMBEDDING_MAX_RETRIES", "3", int),
+            backoff_base_seconds=_env_number(
+                "QUIZFORGE_EMBEDDING_BACKOFF_SECONDS", "1.0", float
+            ),
+            backoff_max_seconds=_env_number(
+                "QUIZFORGE_EMBEDDING_BACKOFF_MAX_SECONDS", "8.0", float
+            ),
+        )
     if provider_name != "ollama":
         raise ValueError(
-            f"Unsupported embedding provider '{provider_name}'. Currently supported: gemini, ollama."
+            f"Unsupported embedding provider '{provider_name}'. "
+            "Currently supported: gemini, ollama, openai."
         )
 
     return OllamaEmbeddingProvider(

@@ -72,6 +72,15 @@ async def generate_questions(
     misconceptions: Optional[Sequence[str]] = None,
     language: str = "vi",
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+    plan: Optional[
+        Sequence[
+            tuple[
+                Union[BloomLevel, str],
+                Union[DifficultyLevel, str],
+                Optional[str],
+            ]
+        ]
+    ] = None,
 ) -> GenerationResult:
     """Build an M3 prompt from retrieved context and generate raw model output."""
 
@@ -86,6 +95,7 @@ async def generate_questions(
         misconceptions=misconceptions,
         language=language,
         max_context_tokens=max_context_tokens,
+        plan=plan,
     )
     return await generate_from_prompt(prompt, llm_client=llm_client)
 
@@ -111,6 +121,16 @@ async def generate_validated_questions(
     reject_positional_options: bool = True,
     existing_stems: Sequence[str] = (),
     shuffle: bool = True,
+    plan: Optional[
+        Sequence[
+            tuple[
+                Union[BloomLevel, str],
+                Union[DifficultyLevel, str],
+                Optional[str],
+            ]
+        ]
+    ] = None,
+    status: str = "draft",
 ) -> ValidatedGeneration:
     """Generate raw output, then run the deterministic quality gate in one call.
 
@@ -130,6 +150,7 @@ async def generate_validated_questions(
         misconceptions=misconceptions,
         language=language,
         max_context_tokens=max_context_tokens,
+        plan=plan,
     )
     quality = validate_generated_questions(
         generation.raw_output,
@@ -138,6 +159,8 @@ async def generate_validated_questions(
         question_id_prefix=question_id_prefix,
         bloom_level=bloom_level,
         difficulty=difficulty,
+        question_plan=plan,
+        status=status,
         prompt_version=generation.prompt_version,
         generator_model=generation.model,
         concept_ids=concept_ids,

@@ -38,6 +38,11 @@ def make_document_id(course_id: str, sha256: str) -> str:
     return "doc_" + _digest(course_id, sha256.strip().lower(), length=16)
 
 
+def make_course_id(name: str, description: str, created_at: datetime) -> str:
+    """Deterministic course ID; the timestamp keeps same-name courses distinct."""
+    return "course_" + _digest(name, description, created_at.isoformat(), length=12)
+
+
 @dataclass(frozen=True)
 class Course:
     id: str
@@ -76,6 +81,10 @@ class DuplicateDocumentError(CatalogError):
         self.existing = existing
 
 
+class DocumentNotFoundInCatalogError(CatalogError):
+    """No registered document with this ID exists in the course."""
+
+
 class CourseCatalog:
     """Thread-safe in-memory course/document catalogue."""
 
@@ -95,13 +104,7 @@ class CourseCatalog:
         with self._lock:
             created_at = _utcnow()
             course = Course(
-                id="course_"
-                + _digest(
-                    clean_name,
-                    clean_description,
-                    created_at.isoformat(),
-                    length=12,
-                ),
+                id=make_course_id(clean_name, clean_description, created_at),
                 name=clean_name,
                 description=clean_description,
                 created_at=created_at,
@@ -176,3 +179,21 @@ class CourseCatalog:
             return self._documents_by_hash.get(
                 (course_id, sha256.strip().lower())
             )
+
+    def delete_document(self, course_id: str, doc_id: str) -> DocumentRecord:
+        """Remove one document registration from a course.
+
+        The caller deletes the indexed vectors first; this only forgets the
+        catalogue row (and its hash), so re-uploading the same file is allowed
+        again afterwards.
+        """
+        with self._lock:
+            self.get_course(course_id)
+            record = self._documents.get(doc_id)
+            if record is None or record.course_id != course_id:
+                raise DocumentNotFoundInCatalogError(
+                    f"document {doc_id!r} was not found in course {course_id!r}"
+                )
+            del self._documents[doc_id]
+            self._documents_by_hash.pop((course_id, record.sha256), None)
+            return record

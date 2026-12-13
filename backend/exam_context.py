@@ -101,6 +101,12 @@ class AssembledContext:
 # --------------------------------------------------------------------------- #
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Slide exporters often encode bullet icons in the Unicode private-use area
+# (for example \uf0a8 from Wingdings). They carry no text, and models drop or
+# replace them, so strip them before prompting and before evidence matching.
+_INVISIBLE_CHARS = re.compile(
+    r"[\ue000-\uf8ff\u200b-\u200f\u2060-\u2064\ufeff]"
+)
 _WHITESPACE = re.compile(r"\s+")
 # Mọi thẻ mở/đóng <source ...> hoặc <context ...> (kể cả có khoảng trắng, hoa/thường).
 _RESERVED_TAG = re.compile(r"<(\s*/?\s*(?:source|context)\b)", re.IGNORECASE)
@@ -112,8 +118,9 @@ def estimate_tokens(text: str) -> int:
 
 
 def normalize_for_match(text: str) -> str:
-    """Chuẩn hóa NFC và gộp khoảng trắng, dùng khi so khớp ``evidence_quote``."""
-    return _WHITESPACE.sub(" ", unicodedata.normalize("NFC", text)).strip()
+    """Chuẩn hóa NFC, bỏ ký tự vô hình và gộp khoảng trắng khi so bằng chứng."""
+    text = _INVISIBLE_CHARS.sub("", unicodedata.normalize("NFC", text))
+    return _WHITESPACE.sub(" ", text).strip()
 
 
 def neutralize_delimiters(text: str) -> str:
@@ -129,7 +136,7 @@ def clean_single_line(text: str, max_len: int) -> str:
 
 
 def _clean_content(text: str) -> str:
-    text = unicodedata.normalize("NFC", text)
+    text = _INVISIBLE_CHARS.sub("", unicodedata.normalize("NFC", text))
     return _CONTROL_CHARS.sub("", text).strip()
 
 

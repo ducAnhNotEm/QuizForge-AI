@@ -456,6 +456,28 @@ class ConceptCatalog:
         with self._lock:
             self._by_course.pop(course_id, None)
 
+    def remove_document(self, course_id: str, doc_id: str) -> None:
+        """Forget a deleted document as a concept source.
+
+        Concepts that only appeared in that document disappear; concepts that
+        still have other sources keep their name, aliases and importance.
+        """
+        with self._lock:
+            records = self._by_course.get(course_id)
+            if not records:
+                return
+            kept: dict[str, ConceptRecord] = {}
+            for concept_id, record in records.items():
+                if doc_id not in record.source_doc_ids:
+                    kept[concept_id] = record
+                    continue
+                remaining = tuple(
+                    source for source in record.source_doc_ids if source != doc_id
+                )
+                if remaining:
+                    kept[concept_id] = replace(record, source_doc_ids=remaining)
+            self._by_course[course_id] = kept
+
     def count(self, course_id: str) -> int:
         with self._lock:
             return len(self._by_course.get(course_id, {}))

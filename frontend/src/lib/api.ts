@@ -2,8 +2,10 @@ import type {
   AnswerDiagnosticRequest,
   ApiEnvelope,
   Course,
+  CreateExamRequest,
   DiagnosticSession,
   DocumentRecord,
+  ExamCreated,
   GenerateQuestionsRequest,
   GenerateQuestionsResponse,
   HealthData,
@@ -78,6 +80,8 @@ export function getErrorHint(
       return "Bài kiểm tra này đã hoàn thành. Hãy bắt đầu một bài kiểm tra mới.";
     case "DIAGNOSTIC_QUESTION_MISMATCH":
       return "Câu trả lời không khớp với câu hỏi đang hiển thị. Tải lại phiên kiểm tra rồi thử lại.";
+    case "EXAM_GENERATION_FAILED":
+      return "Mô hình chưa sinh đủ câu hỏi đạt chuẩn. Hãy thử tạo đề lại; nếu vẫn lỗi, kiểm tra tài liệu đã tải lên.";
     default:
       return "Vui lòng kiểm tra kết nối backend FastAPI tại cổng 8000.";
   }
@@ -171,6 +175,13 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
       );
     },
 
+    deleteDocument: (courseId: string, docId: string) =>
+      requestJson<DocumentRecord & { vectors_deleted: boolean }>(
+        `/api/courses/${encodeURIComponent(courseId)}/documents/${encodeURIComponent(docId)}`,
+        { method: "DELETE" },
+        fetchImpl
+      ),
+
     searchCourse: (
       courseId: string,
       query: string,
@@ -233,6 +244,17 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
     startDiagnostic: (courseId: string, body: StartDiagnosticRequest = {}) =>
       requestJson<DiagnosticSession>(
         `/api/courses/${encodeURIComponent(courseId)}/diagnostics`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        fetchImpl
+      ),
+
+    createExam: (courseId: string, body: CreateExamRequest = {}) =>
+      requestJson<ExamCreated>(
+        `/api/courses/${encodeURIComponent(courseId)}/exams`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },

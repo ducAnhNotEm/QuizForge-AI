@@ -236,6 +236,27 @@ def test_find_evidence_nfc_and_whitespace_insensitive():
     assert not find_evidence("   ", ctx.sources)
 
 
+def test_slide_bullet_glyphs_are_stripped_before_evidence_matching():
+    # PowerPoint/Wingdings bullets live in the private-use area. A model sees
+    # them as decoration and usually drops them when quoting; that must not
+    # reject an otherwise grounded question.
+    ctx = assemble_context(
+        [
+            make_chunk(
+                0,
+                "5.1 Thổi còi\n\uf0a8 Mục đích: lên tiếng.\n"
+                "\uf0a8 Hình thức: công khai hoặc ẩn danh.",
+            )
+        ]
+    )
+    assert "\uf0a8" not in ctx.text
+    assert find_evidence(
+        "Mục đích: lên tiếng. Hình thức: công khai hoặc ẩn danh.",
+        ctx.sources,
+        ["S1"],
+    )
+
+
 # ---------------------------------------------------------------- prompt
 
 

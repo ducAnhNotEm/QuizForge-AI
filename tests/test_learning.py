@@ -441,3 +441,26 @@ def test_profile_without_questions_lists_no_topics():
     assert response.status_code == 200
     assert body["assessed"] is False
     assert body["topics"] == []
+
+
+def test_result_lists_all_six_cognitive_tiers_even_when_some_are_untested():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "easy", "bloom": "remember"} for _ in range(4)]
+    )
+
+    session = start(client, course_id, question_count=4).json()["data"]
+    while session["status"] == "in_progress":
+        session = answer(client, services, session).json()["data"]
+
+    result = session["result"]
+    assert [item["bloom_level"] for item in result["cognitive"]] == [
+        "remember",
+        "understand",
+        "apply",
+        "analyze",
+        "evaluate",
+        "create",
+    ]
+    assert result["cognitive"][0]["attempts"] == 4
+    assert all(item["attempts"] == 0 for item in result["cognitive"][1:])
+    assert result["cognitive_level"] == "remember"

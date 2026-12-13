@@ -17,7 +17,7 @@ Two invariants are enforced here instead of in the prompt or the UI:
 from __future__ import annotations
 
 import threading
-from typing import Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from backend.mcq_parsing import canon_text
 from backend.schemas import QuestionStatus, TargetMCQuestion
@@ -29,6 +29,10 @@ class QuestionBankError(RuntimeError):
 
 class DuplicateQuestionError(QuestionBankError):
     """The bank already holds this question ID or an equivalent stem."""
+
+
+class QuestionNotEditableError(QuestionBankError):
+    """Only draft questions may be edited; review decides the rest."""
 
 
 class QuestionNotFoundError(QuestionBankError, KeyError):
@@ -48,6 +52,84 @@ def _coerce_status(value: QuestionStatus | str) -> QuestionStatus:
         raise QuestionBankError(
             f"Unknown review status {value!r}; expected one of {allowed}"
         ) from exc
+
+
+EDITABLE_QUESTION_FIELDS = frozenset(
+    {
+        "question",
+        "options",
+        "correct_option_id",
+        "explanation",
+        "difficulty",
+        "bloom_level",
+        "evidence_quote",
+    }
+)
+
+
+def _consistent_rationales(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep only rationales that still match the (possibly edited) answer key."""
+    correct = str(payload.get("correct_option_id"))
+    options = payload.get("options") or []
+    expected = {
+        str(option.get("id"))
+        for option in options
+        if str(option.get("id")) != correct
+    }
+    rationales = [
+        item
+        for item in payload.get("distractor_rationales") or []
+        if str(item.get("option_id")) != correct
+    ]
+    ids = [str(item.get("option_id")) for item in rationales]
+    if len(set(ids)) != len(ids) or set(ids) != expected:
+        return []
+    return rationales
+
+
+_OPTION_LABELS = ("A", "B", "C", "D")
+
+
+def _normalize_options(options: Sequence[Any]) -> list[dict[str, Any]]:
+    """Accept plain texts (A-D order), dicts or ``OptionItem`` models."""
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(options):
+        label = _OPTION_LABELS[index] if index < len(_OPTION_LABELS) else str(index)
+        if isinstance(item, str):
+            normalized.append({"id": label, "text": item})
+        elif isinstance(item, dict):
+            normalized.append(
+                {"id": item.get("id") or label, "text": item.get("text", "")}
+            )
+        else:  # OptionItem (or compatible model)
+            normalized.append(item.model_dump())
+    return normalized
+
+
+def apply_question_edits(
+    question: TargetMCQuestion, changes: dict[str, Any]
+) -> TargetMCQuestion:
+    """Apply human edits to a draft question and return the validated copy.
+
+    Shared by the in-memory and SQLite banks so both enforce the same rules:
+    identity fields cannot change, omitted fields keep their value, and
+    distractor rationales are dropped when the answer key no longer matches.
+    """
+    payload = question.model_dump()
+    prepared = dict(changes)
+    if prepared.get("options") is not None:
+        prepared["options"] = _normalize_options(prepared["options"])
+    payload.update(
+        {
+            key: value
+            for key, value in prepared.items()
+            if key in EDITABLE_QUESTION_FIELDS and value is not None
+        }
+    )
+    payload["status"] = QuestionStatus.DRAFT
+    if "options" in prepared or "correct_option_id" in prepared:
+        payload["distractor_rationales"] = _consistent_rationales(payload)
+    return TargetMCQuestion.model_validate(payload)
 
 
 class InMemoryQuestionBank:
@@ -74,9 +156,26 @@ class InMemoryQuestionBank:
     def add_many(self, questions: Sequence[TargetMCQuestion]) -> list[TargetMCQuestion]:
         """Store a batch atomically: either every question is added or none is."""
         with self._lock:
+            seen_ids: set[str] = set()
+            seen_stems: set[tuple[str, str]] = set()
             for question in questions:
                 self._check_new(question)
-            return [self.add(question) for question in questions]
+                stem_key = (question.course_id, canon_text(question.question))
+                if question.id in seen_ids or stem_key in seen_stems:
+                    raise DuplicateQuestionError(
+                        "the batch contains a duplicate question id or stem"
+                    )
+                seen_ids.add(question.id)
+                seen_stems.add(stem_key)
+            stored: list[TargetMCQuestion] = []
+            for question in questions:
+                copy = question.model_copy(deep=True)
+                self._by_id[copy.id] = copy
+                self._stem_index[
+                    (copy.course_id, canon_text(copy.question))
+                ] = copy.id
+                stored.append(copy.model_copy(deep=True))
+            return stored
 
     def review(
         self, question_id: str, status: QuestionStatus | str
@@ -95,6 +194,39 @@ class InMemoryQuestionBank:
             updated = current.model_copy(deep=True)
             # validate_assignment=True on TargetMCQuestion re-runs integrity rules.
             updated.status = new_status
+            self._by_id[question_id] = updated
+            return updated.model_copy(deep=True)
+
+    def update(
+        self, question_id: str, changes: dict[str, Any]
+    ) -> TargetMCQuestion:
+        """Apply human edits to a draft question and re-validate it.
+
+        ``changes`` may contain ``question``, ``options``, ``correct_option_id``,
+        ``explanation``, ``difficulty``, ``bloom_level`` and ``evidence_quote``.
+        Identity fields (``id``, ``course_id``, ``status``, timestamps) cannot
+        be changed here; use :meth:`review` for the review workflow.
+        """
+        with self._lock:
+            current = self._require(question_id)
+            if current.status != QuestionStatus.DRAFT:
+                raise QuestionNotEditableError(
+                    f"question {question_id!r} is {current.status.value}; "
+                    "only draft questions can be edited"
+                )
+            updated = apply_question_edits(current, changes)
+
+            new_key = (updated.course_id, canon_text(updated.question))
+            existing_id = self._stem_index.get(new_key)
+            if existing_id is not None and existing_id != question_id:
+                raise DuplicateQuestionError(
+                    f"course {updated.course_id!r} already has this question stem "
+                    f"(id {existing_id!r})"
+                )
+            old_key = (current.course_id, canon_text(current.question))
+            if old_key != new_key:
+                self._stem_index.pop(old_key, None)
+            self._stem_index[new_key] = question_id
             self._by_id[question_id] = updated
             return updated.model_copy(deep=True)
 

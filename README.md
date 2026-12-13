@@ -24,9 +24,9 @@ Dự án tham khảo kiến trúc từ [QuestGen-AI-Agent](https://github.com/cR
 
 | Thành viên | Vai trò | Khu vực phụ trách chính |
 |---|---|---|
-| **SV1** | RAG & Document Pipeline | `backend/documents.py`, `backend/ingestion.py` (Upload, trích xuất text, chia chunk, vector indexing) |
-| **SV2** | Question Generation & Quality | `backend/generation.py`, `backend/exam_builder.py` (Prompt engineering, validate JSON Schema, chống trùng lặp) |
-| **SV3** | UI & E2E Integration, QA | `app/(root)/chat/page.tsx`, `components/` (Frontend UI, review flow, điều phối API và kiểm thử tích hợp) |
+| **SV1** | RAG & Document Pipeline | `backend/documents.py`, `backend/ingestion.py`, `backend/retrieval.py` (Upload, trích xuất text, chia chunk, vector indexing) |
+| **SV2** | Question Generation & Quality | `backend/generation.py`, `backend/exam_plan.py`, `backend/quality_gate.py` (Blueprint Bloom, prompt, validate JSON Schema, chống trùng lặp) |
+| **SV3** | UI & E2E Integration, QA | `frontend/src/app/page.tsx`, `frontend/src/components/` (UI 3 tab, làm đề, kết quả nhận thức, điều phối API và kiểm thử tích hợp) |
 
 ---
 
@@ -52,13 +52,24 @@ Biến môi trường tối thiểu (mặc định dùng Ollama local):
 
 | Biến | Ý nghĩa |
 |---|---|
-| `QUIZFORGE_LLM_PROVIDER` | `ollama` (mặc định), `gemini`, `openai` |
-| `QUIZFORGE_LLM_MODEL` | Tên model sinh câu hỏi, ví dụ `qwen2.5` |
-| `GEMINI_API_KEY` / `OPENAI_API_KEY` | Chỉ cần khi chọn provider tương ứng |
+| `QUIZFORGE_LLM_PROVIDER` | `ollama` (mặc định), `gemini`, `openai` (mọi endpoint OpenAI-compatible: OpenAI, XAH, DeepSeek…) |
+| `QUIZFORGE_LLM_MODEL` | Tên model sinh câu hỏi, ví dụ `qwen2.5` hoặc `deepseek-v4.1-flash` |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | Chỉ cần khi chọn provider tương ứng; `OPENAI_API_KEY` dùng chung cho LLM và embedding OpenAI-compatible |
+| `OPENAI_API_BASE_URL` | Base URL khi provider là `openai`, ví dụ `https://api.xah.io/v1` |
 | `OLLAMA_BASE_URL` | Mặc định `http://127.0.0.1:11434` |
-| `QUIZFORGE_EMBEDDING_MODEL` | Model nhúng, mặc định `embeddinggemma` |
+| `QUIZFORGE_EMBEDDING_PROVIDER` | `ollama` (mặc định), `gemini`, `openai` |
+| `QUIZFORGE_EMBEDDING_MODEL` | Model nhúng; mặc định tùy provider (`embeddinggemma`, `gemini-embedding-001`, `text-embedding-3-small`) |
+| `QUIZFORGE_RETRIEVAL_MAX_DISTANCE` | Ngưỡng cosine distance tối đa của kết quả tìm kiếm; mặc định `0.45`, nên nâng ~`0.7` khi dùng `text-embedding-3-small` |
 | `QUIZFORGE_CHROMA_PATH` | Thư mục lưu ChromaDB |
+| `QUIZFORGE_DB_PATH` | File SQLite cho môn học/tài liệu/câu hỏi/concept/hồ sơ; mặc định `backend/data/quizforge.db`, đặt `memory` để chạy tạm |
 | `QUIZFORGE_CORS_ORIGINS` | Danh sách origin frontend, phân tách bằng dấu phẩy |
+
+> Dữ liệu môn học, tài liệu, câu hỏi, khái niệm và hồ sơ năng lực được lưu vào
+> SQLite và tồn tại qua lần restart. Phiên làm bài (bài kiểm tra) vẫn nằm trong RAM.
+>
+> Khi đổi provider/model embedding, vector cũ không dùng lại được: xóa thư mục
+> Chroma hiện tại (hoặc đặt `QUIZFORGE_CHROMA_COLLECTION` mới) rồi upload lại
+> tài liệu để lập chỉ mục bằng embedding mới.
 
 Chạy test (không cần mạng, không cần Chroma):
 
@@ -66,6 +77,24 @@ Chạy test (không cần mạng, không cần Chroma):
 python -m pytest -q
 ```
 
-Luồng MVP đã nối: tạo môn → tải tài liệu → tìm kiếm → sinh câu hỏi (quality
-gate + chống trùng) → duyệt `accepted`/`rejected`. Đặc tả chi tiết ở
+Luồng MVP đã nối: tạo môn → tải tài liệu → tạo đề phủ toàn bộ tài liệu (10–50
+câu, đủ 6 mức Bloom, dễ → khó) → làm bài → xem kết quả theo mức nhận thức.
+Giao diện học sinh chỉ còn 3 tab: **Không gian học**, **Bài kiểm tra**, **Kết quả
+học tập**. Các API sinh câu hỏi/duyệt câu hỏi cũ vẫn tồn tại cho kho câu hỏi nội
+bộ nhưng không còn nút thừa trên UI. Đặc tả chi tiết ở
 [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) mục 7.
+
+---
+
+## ▶️ Chạy Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Mở `http://localhost:3000`. Next.js proxy `/api/*` sang backend
+`http://127.0.0.1:8000`; chạy backend trước khi mở UI.
+
+Kiểm tra frontend: `npm test`, `npx tsc --noEmit`, `npm run build`.

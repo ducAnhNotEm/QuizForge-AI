@@ -18,18 +18,26 @@
       │     POST /api/courses/{course_id}/documents
       │     └── SV1 (RAG): Bóc tách text -> Chunking -> Vector Index
       │
-      ├─ 3. Yêu cầu sinh câu hỏi trắc nghiệm (Kèm ma trận Bloom & độ khó)
-      │     POST /api/courses/{course_id}/questions/generate  (MVP Target Endpoint)
-      │     (Hoặc luồng QuestGen gốc: POST /api/threads -> POST .../generations)
-      │     └── SV1: Tìm context liên quan
-      │     └── SV2: Prompt LLM theo cấp độ Bloom -> Nhận output -> Validate Schema
+      ├─ 3. Tạo đề kiểm tra phủ toàn bộ tài liệu
+      │     POST /api/courses/{course_id}/exams
+      │     └── Blueprint 6 mức Bloom, số câu co giãn 10–50, dễ → khó
+      │     └── SV1: Lấy mẫu toàn bộ chunk (không cần similarity query)
+      │     └── SV2: Prompt LLM theo từng câu trong blueprint -> Validate Schema
+      │     └── Câu qua quality gate được lưu thẳng "accepted"
       │
-      ├─ 4. Hiển thị danh sách câu hỏi DRAFT kèm nguồn trích dẫn & mức độ Bloom
-      │     UI hiển thị 4 lựa chọn, đáp án, giải thích, nhãn Bloom, tên file & trang trích dẫn
+      ├─ 4. Học sinh làm đề tuyến tính
+      │     POST /api/diagnostics/{session_id}/answers
+      │     UI hiển thị 4 lựa chọn; sau mỗi câu trả về đáp án, giải thích,
+      │     nhãn Bloom, độ khó và nguồn trích dẫn
       │
-      └─ 5. Người dùng xem xét và Review
-            PATCH /api/questions/{question_id}/review
-            └── Trạng thái chuyển thành: "accepted" hoặc "rejected"
+      └─ 5. Xem kết quả theo 6 mức nhận thức
+            GET /api/diagnostics/{session_id} + GET /api/courses/{course_id}/profile
+            └── cognitive: 6 tầng Bloom, cognitive_level, chủ đề yếu, gợi ý
+
+Luồng kho câu hỏi nội bộ (giữ để tương thích, UI học sinh không dùng):
+
+      POST /api/courses/{course_id}/questions/generate  -> câu "draft"
+      PATCH /api/questions/{question_id}/review         -> "accepted" | "rejected"
 ```
 
 ---
@@ -133,9 +141,13 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 | `MODEL_TIMEOUT` | 504 / 500 | Quá thời gian gọi LLM | Hiển thị nút "Thử lại (Retry)" |
 | `SCHEMA_VALIDATION_ERROR` | 422 / 502 | LLM sinh JSON sai định dạng, thiếu 4 đáp án hoặc đáp án đúng không khớp | Tự động thử sinh lại (regenerate) hoặc thông báo lỗi |
 | `DUPLICATE_DOCUMENT` | 409 | Cùng một file (SHA-256) đã được tải lên đúng môn học đó | Hiển thị tài liệu đã tồn tại, không tải lại |
-| `NO_CONTEXT` | 422 | Retrieval không trả về đoạn nào đủ gần để sinh câu hỏi | Gợi ý tải thêm tài liệu hoặc đổi chủ đề |
+| `DOCUMENT_NOT_FOUND` | 404 | `doc_id` không thuộc môn học (hoặc đã bị xóa) | Tải lại danh sách tài liệu |
+| `NO_CONTEXT` | 422 | Retrieval không trả về đoạn nào đủ gần để sinh câu hỏi, hoặc môn chưa có tài liệu khi tạo đề | Gợi ý tải thêm tài liệu hoặc đổi chủ đề |
+| `EXAM_GENERATION_FAILED` | 502 | Quality gate chỉ giữ được dưới 4 câu hợp lệ sau khi sinh đề phủ toàn bộ | Thử tạo đề lại; kiểm tra tài liệu và cấu hình model |
 | `QUESTION_NOT_FOUND` | 404 | `question_id` không có trong ngân hàng câu hỏi | Quay lại danh sách câu hỏi |
 | `DUPLICATE_QUESTION` | 409 | Câu hỏi trùng ID hoặc trùng stem trong cùng môn | Bỏ qua và sinh batch mới |
+| `QUESTION_NOT_EDITABLE` | 409 | Cố sửa câu đã `accepted`/`rejected` | Chỉ sửa câu `draft`; dùng endpoint review để đổi trạng thái |
+| `VALIDATION_ERROR` | 422 | Body sai kiểu/thiếu trường (FastAPI/Pydantic) | Hiển thị lỗi từng trường |
 | `SERVICE_UNAVAILABLE` | 503 | Chưa cấu hình embedding provider / ChromaDB | Kiểm tra biến môi trường và khởi động lại backend |
 | `DIAGNOSTIC_NOT_READY` | 422 | Kho câu hỏi của môn có dưới 4 câu dùng được (đã loại `rejected`) | Sinh thêm câu hỏi từ tài liệu rồi thử lại |
 | `DIAGNOSTIC_NOT_FOUND` | 404 | `session_id` không tồn tại trong RAM (backend restart) | Bắt đầu bài kiểm tra mới |
@@ -180,11 +192,12 @@ uvicorn backend.app:app --reload --port 8000
 
 | Method | Path | Request | Ghi chú |
 |---|---|---|---|
-| `GET` | `/api/health` | — | Trả `status`, `prompt_version`, `question_count` |
+| `GET` | `/api/health` | — | Trả `status`, `prompt_version`, `question_count`, `storage` (`memory` hoặc `sqlite:<path>`) |
 | `GET` | `/api/courses` | — | Danh sách môn học |
 | `POST` | `/api/courses` | `{"name": str, "description": str}` | Trả 201 kèm `id` |
 | `POST` | `/api/courses/{course_id}/documents` | multipart `file` | Parse → chunk → embed → upsert; chặn trùng SHA-256 trong cùng môn (409) |
 | `GET` | `/api/courses/{course_id}/documents` | — | Danh sách tài liệu đã lập chỉ mục |
+| `DELETE` | `/api/courses/{course_id}/documents/{doc_id}` | — | Xóa vector trong Chroma + bản ghi catalog + nguồn concept; trả `vectors_deleted` |
 | `GET` | `/api/courses/{course_id}/search` | `?q=...&top_k=5&keyword_weight=0.25&neighbor_window=0` | Trả `matches` (citation) và `chunks` (đầy đủ); `keyword_weight` trộn điểm vector với trùng khớp từ khóa (bỏ trống = mặc định server, `0` = tắt) |
 | `GET` | `/api/courses/{course_id}/concepts` | — | Khái niệm đã trích xuất, sắp theo `importance` giảm dần |
 | `POST` | `/api/courses/{course_id}/concepts/extract` | — | Trích xuất lại từ toàn bộ chunk; cần vector store có `get_chunks`, nếu không trả 503 |
@@ -192,8 +205,10 @@ uvicorn backend.app:app --reload --port 8000
 | `POST` | `/api/courses/{course_id}/questions/generate` | xem bên dưới | Retrieval → prompt → quality gate → gắn `concept_ids` → lưu `draft` |
 | `GET` | `/api/courses/{course_id}/questions` | `?status=draft\|accepted\|rejected` | Lọc theo trạng thái duyệt |
 | `GET` | `/api/questions/{question_id}` | — | Một câu hỏi |
+| `PATCH` | `/api/questions/{question_id}` | `{"question"?, "options"?: [str], "correct_option_id"?, "explanation"?, "difficulty"?, "bloom_level"?, "evidence_quote"?}` | Sửa câu `draft` rồi validate lại; 409 `QUESTION_NOT_EDITABLE` nếu đã duyệt |
 | `PATCH` | `/api/questions/{question_id}/review` | `{"status": "accepted"\|"rejected"}` | Câu `accepted` bắt buộc có `source_refs` |
 | `POST` | `/api/courses/{course_id}/diagnostics` | `{"learner_id": str, "question_count": 8}` | Tạo bài kiểm tra thích ứng, trả câu hỏi đầu tiên (201) |
+| `POST` | `/api/courses/{course_id}/exams` | `{"learner_id": str?, "question_count": 10-50?, "language": "vi"\|"en"?}` | Luồng học sinh: sinh đề phủ toàn bộ tài liệu, đủ 6 mức Bloom, mở phiên tuyến tính dễ → khó (201) |
 | `GET` | `/api/diagnostics/{session_id}` | — | Xem lại phiên đang làm (không phát lại feedback) |
 | `POST` | `/api/diagnostics/{session_id}/answers` | `{"question_id": str, "selected_option_id": "A"\|null}` | Chấm câu hiện tại, trả feedback + câu kế tiếp hoặc kết quả |
 | `GET` | `/api/courses/{course_id}/profile` | `?learner_id=...` | Hồ sơ mastery theo chủ đề và gợi ý hành động |
@@ -233,7 +248,7 @@ uvicorn backend.app:app --reload --port 8000
   "generation": {
     "provider": "ollama",
     "model": "qwen2.5",
-    "prompt_version": "mcq-v1.3",
+    "prompt_version": "mcq-v1.4",
     "source_count": 5
   }
 }
@@ -260,19 +275,77 @@ chuẩn hóa, nên upload lại cùng tài liệu không sinh ID mới.
   danh sách hiện tại bằng kết quả mới.
 - `PATCH /api/concepts/{concept_id}` chỉ đổi `name`/`aliases`; `concept_id`
   không đổi để câu hỏi cũ vẫn giữ liên kết.
-- Catalog hiện là in-memory (`AppServices.concepts`); interface đã tách để thay
-  bằng repository SQL ở bước persistence.
+- Xóa tài liệu sẽ gỡ `doc_id` khỏi `source_doc_ids`; concept nào chỉ còn nguồn từ
+  tài liệu đã xóa thì bị xóa theo.
+
+### 7.2.1. Xóa tài liệu khỏi môn học
+
+```http
+DELETE /api/courses/{course_id}/documents/{doc_id}
+```
+
+- Xóa toàn bộ chunk của tài liệu trong ChromaDB trước, sau đó xóa bản ghi
+  catalog và dọn concept liên quan, nên tài liệu đã xóa không thể xuất hiện lại
+  trong kết quả tìm kiếm/trích dẫn.
+- Trả `200` với `{...DocumentRecord, "vectors_deleted": bool}`. Nếu vector store
+  chưa cấu hình được, backend vẫn xóa metadata và trả `vectors_deleted: false`
+  kèm cảnh báo trong log.
+- `404 DOCUMENT_NOT_FOUND` khi `doc_id` không thuộc môn; `404 COURSE_NOT_FOUND`
+  khi môn không tồn tại.
+- Sau khi xóa, upload lại đúng file đó được chấp nhận (SHA-256 đã được giải
+  phóng).
+
+### 7.2.2. Sửa câu hỏi nháp
+
+```http
+PATCH /api/questions/{question_id}
+```
+
+```json
+{
+  "question": "Điều kiện bắt buộc của tìm kiếm nhị phân là gì?",
+  "options": ["Mảng đã sắp xếp", "Mảng rỗng", "Mảng chỉ có số dương", "Mảng có 2 phần tử"],
+  "correct_option_id": "A",
+  "explanation": "Chỉ mảng đã sắp xếp mới cho phép loại nửa khoảng tìm kiếm.",
+  "difficulty": "medium",
+  "bloom_level": "understand"
+}
+```
+
+- Chỉ câu `draft` được sửa; câu đã duyệt trả `409 QUESTION_NOT_EDITABLE`.
+  Không thể đổi `id`, `course_id`, `status` qua endpoint này.
+- `options` là 4 chuỗi theo thứ tự A-D (gửi kèm `correct_option_id` nếu đổi đáp
+  án). Câu hỏi được validate lại toàn bộ: 4 phương án khác nhau, đáp án đúng tồn
+  tại, `distractor_rationales` không còn khớp sẽ bị bỏ (trường optional).
+- Trùng stem với câu khác trong môn trả `409 DUPLICATE_QUESTION`.
 
 ### 7.3. Trạng thái lưu trữ
 
-`CourseCatalog` và `InMemoryQuestionBank` là implementation tham chiếu, chưa
-phải database. `create_app(services=...)` nhận repository thay thế, nên khi nhóm
-chốt SQLite/PostgreSQL chỉ cần viết lớp mới cùng interface thay vì sửa route.
+Mặc định backend dùng **SQLite** (`backend/storage.py`), nên môn học, tài liệu,
+câu hỏi, khái niệm và hồ sơ năng lực sống qua lần restart:
+
+- `QUIZFORGE_DB_PATH` chọn file database; bỏ trống dùng
+  `backend/data/quizforge.db`, đặt `memory`/`:memory:` để chạy tạm không ghi đĩa.
+- Một connection dùng chung (`SqliteDatabase`), bật WAL; payload của model lưu ở
+  cột JSON, các cột `course_id`, `status`, `stem_key`, `sha256` chỉ để index và
+  ép ràng buộc duy nhất.
+- `create_app(services=...)` vẫn nhận repository thay thế; test truyền
+  `AppServices` in-memory. `AppServices.from_environment()` là nơi chọn backend.
+- Phiên làm bài (`diagnostic session`) vẫn nằm trong RAM vì là dữ liệu ngắn hạn;
+  hồ sơ mastery thì được persist ngay sau mỗi câu trả lời.
 
 ### 7.4. Kiểm tra đầu vào thích ứng và hồ sơ năng lực
 
-Dịch vụ nằm ở `backend/learning.py`. Đây là bài kiểm tra **thích ứng**, không
-phải danh sách câu hỏi dễ → khó cố định:
+Dịch vụ nằm ở `backend/learning.py` và hỗ trợ hai chiến lược dùng chung một
+endpoint trả lời:
+
+- `adaptive` — bài kiểm tra đầu vào ngắn, giữ để tương thích API cũ.
+- `linear` — đề phủ toàn bộ tài liệu, dễ → khó, do `POST /exams` mở (mục 7.5).
+
+Phần dưới mô tả chiến lược `adaptive`; chiến lược `linear` chỉ khác cách chọn
+thứ tự câu, còn feedback, chấm điểm và hồ sơ năng lực dùng chung.
+
+Bài kiểm tra thích ứng **không** phải danh sách câu hỏi dễ → khó cố định:
 
 1. Câu đầu tiên ở mức `medium`.
 2. Mỗi câu trả lời cập nhật một ước lượng năng lực `ability` (0..1) bằng cập
@@ -397,6 +470,18 @@ Khi câu cuối được trả lời, `question = null` và `result` xuất hi�
         "last_practiced_at": "2026-12-04T08:00:00Z"
       }
     ],
+    "cognitive": [
+      {
+        "bloom_level": "remember",
+        "name": "Nhận biết",
+        "attempts": 2,
+        "correct": 2,
+        "mastery": 1.0,
+        "level": "advanced"
+      },
+      {"...": "đủ 6 tầng; tầng chưa có câu hỏi có attempts = 0 và level = unknown"}
+    ],
+    "cognitive_level": "apply",
     "weakest_topic": {"...": "TopicMastery yếu nhất"},
     "recommendation": {
       "action": "practice_topic",
@@ -442,6 +527,8 @@ Trả `LearnerProfile`:
   "sessions": 2,
   "answered": 12,
   "topics": [{"...": "TopicMastery"}],
+  "cognitive": [{"...": "CognitiveMastery, luôn đủ 6 tầng"}],
+  "cognitive_level": "analyze",
   "weakest_topic": {"...": "TopicMastery"},
   "recommendation": {"action": "practice_topic", "...": "..."},
   "updated_at": "2026-12-04T08:00:00Z"
@@ -454,3 +541,101 @@ Khi chưa có phiên nào, `assessed = false`, `level = "unknown"`,
 Các `action` có thể có: `start_diagnostic`, `practice_topic`, `review`,
 `advance`. `question_ids` là danh sách câu gợi ý (tối đa 5) để frontend mở
 phiên luyện tập ngay, tránh bắt người học tự chọn lại.
+
+### 7.5. Đề kiểm tra phủ toàn bộ tài liệu & thang nhận thức
+
+Đây là luồng học sinh dùng trong UI 3 tab (Không gian học → Bài kiểm tra →
+Kết quả học tập). Endpoint gộp ba việc: lấy toàn bộ đoạn tài liệu, sinh đề theo
+blueprint 6 mức Bloom, và mở luôn phiên làm bài tuyến tính.
+
+```http
+POST /api/courses/{course_id}/exams
+```
+
+```json
+{"learner_id": "learner_a1b2", "question_count": 36, "language": "vi"}
+```
+
+- `learner_id` mặc định `"local-learner"`.
+- `question_count` bỏ trống để số câu co giãn theo tài liệu; nếu gửi, giá trị
+  được kẹp trong khoảng **10–50**.
+- `language` là `"vi"` hoặc `"en"`.
+- Môn chưa có tài liệu hoặc chưa có chunk trả `422 NO_CONTEXT`.
+
+Quy tắc blueprint (`backend/exam_plan.py`):
+
+1. Lấy mẫu đều toàn bộ chunk của môn (không dùng similarity query), tối đa 50.
+2. Số câu mặc định = `clamp(số_chunk, 10, 50)` — đề dài theo tài liệu, không
+   còn mặc định 6–8 câu trung bình.
+3. Khi đề từ 6 câu trở lên, **mỗi mức Bloom có ít nhất 1 câu**; phần dư chia
+   theo trọng số ưu tiên các tầng thấp.
+4. Độ khó đi kèm Bloom: `remember`/`understand` → `easy`, `apply`/`analyze` →
+   `medium`, `evaluate`/`create` → `hard`.
+5. Đề được sắp xếp theo Bloom tăng dần, nên phiên làm bài đi từ dễ đến khó.
+6. Mỗi chunk được gán cho ít nhất một câu khi tài liệu ngắn hơn số câu; khi tài
+   liệu dài hơn, chunk được lấy mẫu trải đều từ đầu đến cuối.
+7. LLM được gọi theo batch tối đa 10 câu/lần. Câu qua quality gate được lưu
+   thẳng với `status = "accepted"` để học sinh không phải duyệt thủ công;
+   `PATCH /api/questions/{id}/review` vẫn tồn tại cho kho câu hỏi/quản trị.
+
+Response `data` (201):
+
+```json
+{
+  "session": {"...": "DiagnosticSession, strategy = linear"},
+  "blueprint": [
+    {"bloom_level": "remember", "difficulty": "easy", "count": 6},
+    {"bloom_level": "understand", "difficulty": "easy", "count": 6},
+    {"bloom_level": "apply", "difficulty": "medium", "count": 6},
+    {"bloom_level": "analyze", "difficulty": "medium", "count": 6},
+    {"bloom_level": "evaluate", "difficulty": "hard", "count": 6},
+    {"bloom_level": "create", "difficulty": "hard", "count": 6}
+  ],
+  "coverage": {
+    "documents": 2,
+    "chunks_sampled": 48,
+    "chunks_planned": 36,
+    "chunks_used": 36,
+    "questions_planned": 36,
+    "questions_generated": 34,
+    "questions_reused": 2,
+    "questions_fallback": 0,
+    "questions_total": 36,
+    "rejected": 2,
+    "failed_batches": 0,
+    "retried_slots": 0,
+    "recovered_slots": 0
+  },
+  "generation": {
+    "provider": "openai",
+    "model": "deepseek-v4.1-flash",
+    "prompt_version": "mcq-v1.4"
+  }
+}
+```
+
+- `questions_generated` có thể nhỏ hơn `questions_planned` khi quality gate loại
+  câu trùng/thiếu bằng chứng; đề vẫn hợp lệ. `questions_reused` là số câu lấy từ
+  kho của môn để bù chỗ trống; `questions_fallback` là số câu chỉ dùng cho đề
+  hiện tại (có thể trùng stem với kho) để không đoạn tài liệu nào bị bỏ sót;
+  `questions_total = questions_generated + questions_reused + questions_fallback`.
+  Dưới 4 câu hợp lệ trả `502 EXAM_GENERATION_FAILED` kèm `details` để chẩn đoán.
+- Mỗi câu được giao một `source_id` cụ thể trong prompt và quality gate bắt buộc
+  câu đó trích đúng nguồn (bằng chứng phải nằm trong chính nguồn được giao), nên
+  `chunks_used` phản ánh số đoạn thực sự có câu hỏi. Sau lượt sinh chính, hệ
+  thống tái sử dụng câu đã có trong kho cho tầng/đoạn còn thiếu, rồi bù tối đa
+  20 lượt theo batch ≤10 câu qua hai vòng. Cuối cùng, nếu vẫn còn đoạn chưa có
+  câu, hệ thống sinh câu bù phủ (không lưu vào kho) để ưu tiên phủ đủ tài liệu;
+  đoạn chỉ còn thiếu câu sẽ được hỏi ở mức ghi nhớ để tránh lặp lại một mức khó
+  vừa thất bại. `retried_slots` và `recovered_slots` cho biết số lượt bù và số
+  câu thu được thêm.
+- Phiên trả về đã ở trạng thái `in_progress`, câu đầu tiên là tầng thấp nhất.
+  Trả lời bằng đúng `POST /api/diagnostics/{session_id}/answers`; thứ tự câu
+  được giữ nguyên, không nhảy độ khó như chiến lược `adaptive`.
+- Kết quả cuối có `cognitive`: **luôn đủ 6 tầng** (tầng không có câu hỏi có
+  `attempts = 0`, `level = "unknown"`) và `cognitive_level` là tầng cao nhất đạt
+  tỷ lệ đúng ≥ 60%; nếu không tầng nào đạt, trả tầng thấp nhất đã làm.
+- Hồ sơ `GET /profile` cộng dồn cả `cognitive` và `cognitive_level` qua các đề,
+  nên tab Kết quả học tập không cần lưu lịch sử riêng ở trình duyệt.
+- Phiên làm bài vẫn nằm trong RAM: backend restart sẽ mất phiên đang làm, nhưng
+  câu hỏi và hồ sơ đã lưu SQLite vẫn còn.
