@@ -556,6 +556,23 @@ class LearningService:
                 is_correct=is_correct,
                 selected_option_id=selected_option_id,
                 correct_option_id=correct_option,
+                correct_option_text=next(
+                    option.text
+                    for option in current.question.options
+                    if option.id == correct_option
+                ),
+                selected_option_text=(
+                    next(
+                        (
+                            option.text
+                            for option in current.question.options
+                            if option.id == selected_option_id
+                        ),
+                        None,
+                    )
+                    if selected_option_id is not None
+                    else None
+                ),
                 explanation=current.question.explanation,
                 evidence_quote=current.question.evidence_quote,
                 difficulty=current.question.difficulty,
