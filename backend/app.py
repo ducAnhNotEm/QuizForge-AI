@@ -902,6 +902,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
         course_concepts = services.concepts.list(course_id)
 
         accepted: list[TargetMCQuestion] = []
+        stored: list[TargetMCQuestion] = []
         reused: list[TargetMCQuestion] = []
         fallback: list[TargetMCQuestion] = []
         rejected_count = 0
@@ -979,6 +980,11 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 fallback.extend(fresh)
             else:
                 accepted.extend(fresh)
+                # Persist each successful batch immediately. A later timeout or
+                # provider outage must not throw away questions already produced;
+                # they stay in the bank and the next exam can reuse them.
+                if fresh:
+                    stored.extend(services.questions.add_many(fresh))
                 existing_stems.extend(question.question for question in fresh)
             existing_ids.update(question.id for question in fresh)
             rejected_count += len(outcome.quality.rejected)
@@ -1140,7 +1146,11 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             for batch in blueprint.batches():
                 try:
                     await _generate_batch(llm_client, batch)
-                except QualityGateError as exc:
+                except LLMConfigurationError:
+                    # A broken provider configuration will fail every batch;
+                    # surface it instead of returning a misleading partial exam.
+                    raise
+                except (QualityGateError, LLMError) as exc:
                     failed_batches.append(
                         {"index": batch[0].index, "reason": str(exc)}
                     )
@@ -1171,7 +1181,9 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                     before = len(accepted)
                     try:
                         await _generate_batch(llm_client, batch)
-                    except QualityGateError as exc:
+                    except LLMConfigurationError:
+                        raise
+                    except (QualityGateError, LLMError) as exc:
                         failed_batches.append(
                             {
                                 "index": batch[0].index,
@@ -1217,7 +1229,9 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                             target="fallback",
                             ignore_bank_stems=True,
                         )
-                    except QualityGateError as exc:
+                    except LLMConfigurationError:
+                        raise
+                    except (QualityGateError, LLMError) as exc:
                         failed_batches.append(
                             {
                                 "index": batch[0].index,
@@ -1237,23 +1251,28 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             async with LLMClient.from_env() as llm_client:
                 await _run_batches(llm_client)
 
-        if len(accepted) + len(reused) + len(fallback) < 4:
+        if len(stored) + len(reused) + len(fallback) < MIN_EXAM_QUESTIONS:
             raise ApiError(
                 502,
                 "EXAM_GENERATION_FAILED",
-                "Không sinh đủ câu hỏi hợp lệ để tạo đề kiểm tra",
+                (
+                    "Không sinh đủ "
+                    f"{MIN_EXAM_QUESTIONS} câu hỏi hợp lệ để tạo đề kiểm tra"
+                ),
                 {
                     "planned": len(blueprint.slots),
+                    "stored": len(stored),
                     "accepted": len(accepted),
                     "reused": len(reused),
                     "fallback": len(fallback),
+                    "minimum": MIN_EXAM_QUESTIONS,
                     "rejected": rejected_count,
                     "failed_batches": failed_batches,
                 },
             )
 
-        # Top-up batches can recover a lower tier after a higher one, so re-sort
-        # before storing: the linear session must stay easy -> hard end to end.
+        # Top-up batches can recover a lower tier after a higher one, so sort the
+        # final set: the linear session must stay easy -> hard end to end.
         bloom_order = {level: index for index, level in enumerate(BloomLevel)}
         difficulty_order = {
             DifficultyLevel.EASY: 0,
@@ -1267,9 +1286,6 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 difficulty_order[question.difficulty],
             )
 
-        accepted.sort(key=_exam_sort_key)
-
-        stored = services.questions.add_many(accepted)
         exam_questions = sorted(
             [*stored, *reused, *fallback], key=_exam_sort_key
         )
@@ -1291,6 +1307,11 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 "blueprint": blueprint.summary(),
                 "coverage": {
                     "documents": len(documents),
+                    "chunks_total": (
+                        retrieval.total_chunks
+                        if retrieval.total_chunks is not None
+                        else len(chunks)
+                    ),
                     "chunks_sampled": len(chunks),
                     "chunks_planned": len(planned_chunk_ids),
                     "chunks_used": len(used_chunk_ids),

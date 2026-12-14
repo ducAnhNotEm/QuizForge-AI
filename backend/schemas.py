@@ -673,6 +673,14 @@ class RetrievalResult(BaseModel):
         default_factory=list,
         description="Full retrieved chunks (hits first, then optional neighbours), aligned with `matches`",
     )
+    total_chunks: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "How many chunks the course had before sampling. ``None`` when the "
+            "caller did not report it (for example a similarity query)."
+        ),
+    )
 
     @classmethod
     def from_chunks(
@@ -682,12 +690,14 @@ class RetrievalResult(BaseModel):
         query: str,
         chunks: list[RetrievedChunk],
         max_snippet_chars: int = 300,
+        total_chunks: Optional[int] = None,
     ) -> "RetrievalResult":
         return cls(
             course_id=course_id,
             query=query,
             chunks=list(chunks),
             matches=[chunk.to_source_reference(max_snippet_chars) for chunk in chunks],
+            total_chunks=total_chunks,
         )
 
 

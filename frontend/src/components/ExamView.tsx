@@ -263,7 +263,7 @@ export function ExamView({
           </span>
         </div>
         <p className="mt-0.5 text-sm text-on-surface-variant">
-          {course.name} · đề phủ toàn bộ tài liệu, chia đủ 6 mức nhận thức.
+          {course.name} · đề trải đều trên tài liệu, chia đủ 6 mức nhận thức.
         </p>
       </div>
       {profile?.assessed && !started && (
@@ -428,6 +428,9 @@ export function ExamView({
                     ? BLOOM_META[reached].description
                     : "Hãy làm thêm đề để xác định mức nhận thức cao nhất."}
                 </p>
+                <p className="mt-1 text-[11px] text-outline">
+                  Chỉ tính tầng có tối thiểu 2 câu trả lời.
+                </p>
               </div>
             </div>
 
@@ -506,9 +509,23 @@ export function ExamView({
                 <p className="font-bold text-on-surface">Độ phủ của đề</p>
                 <p className="mt-1">
                   {coverage.questions_total} câu · {coverage.chunks_used}/
-                  {coverage.chunks_sampled} đoạn tài liệu · {coverage.documents} tài
+                  {coverage.chunks_total} đoạn tài liệu · {coverage.documents} tài
                   liệu
                 </p>
+                {coverage.chunks_sampled < coverage.chunks_total && (
+                  <p className="mt-0.5">
+                    Đề giới hạn số câu nên chỉ lấy mẫu{" "}
+                    {coverage.chunks_sampled}/{coverage.chunks_total} đoạn.
+                  </p>
+                )}
+                {coverage.rejected > 0 && (
+                  <p className="mt-0.5">
+                    {coverage.rejected} câu bị Quality Gate loại
+                    {coverage.failed_batches > 0
+                      ? ` · ${coverage.failed_batches} lượt sinh lỗi.`
+                      : "."}
+                  </p>
+                )}
                 {(coverage.questions_reused > 0 ||
                   coverage.questions_fallback > 0) && (
                   <p className="mt-0.5">
@@ -679,7 +696,7 @@ export function ExamView({
           ) : (
             <div className="space-y-3 text-sm text-on-surface-variant">
               <p>
-                Một đề duy nhất đi từ câu dễ đến câu khó và phủ toàn bộ tài liệu
+                Một đề duy nhất đi từ câu dễ đến câu khó và trải đều trên tài liệu
                 đã tải lên. Kết quả cho biết bạn đang đạt tới mức nhận thức nào.
               </p>
               <ul className="space-y-2 text-xs">
@@ -721,7 +738,7 @@ export function ExamView({
             )}
             <span>
               {starting
-                ? "Đang đọc toàn bộ tài liệu & sinh đề..."
+                ? "Đang lấy mẫu tài liệu & sinh đề..."
                 : profile?.assessed
                   ? "Tạo đề kiểm tra mới"
                   : "Bắt đầu bài kiểm tra"}

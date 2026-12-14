@@ -405,6 +405,7 @@ def test_retrieve_fallback_samples_evenly_across_course_chunks():
     assert [chunk.chunk_index for chunk in result.chunks] == [0, 3, 6]
     assert all(chunk.score is None for chunk in result.chunks)
     assert len(result.matches) == 3
+    assert result.total_chunks == 10
 
 
 def test_retrieve_fallback_returns_empty_when_store_cannot_list_chunks():

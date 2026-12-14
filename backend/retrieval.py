@@ -388,6 +388,7 @@ class CourseRetriever:
             course_id=course_id.strip(),
             query="",
             chunks=sampled,
+            total_chunks=len(chunks),
         )
 
 

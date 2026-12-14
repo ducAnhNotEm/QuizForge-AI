@@ -18,7 +18,7 @@
       │     POST /api/courses/{course_id}/documents
       │     └── SV1 (RAG): Bóc tách text -> Chunking -> Vector Index
       │
-      ├─ 3. Tạo đề kiểm tra phủ toàn bộ tài liệu
+      ├─ 3. Tạo đề kiểm tra trải đều trên tài liệu
       │     POST /api/courses/{course_id}/exams
       │     └── Blueprint 6 mức Bloom, số câu co giãn 10–50, dễ → khó
       │     └── SV1: Lấy mẫu toàn bộ chunk (không cần similarity query)
@@ -143,7 +143,7 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 | `DUPLICATE_DOCUMENT` | 409 | Cùng một file (SHA-256) đã được tải lên đúng môn học đó | Hiển thị tài liệu đã tồn tại, không tải lại |
 | `DOCUMENT_NOT_FOUND` | 404 | `doc_id` không thuộc môn học (hoặc đã bị xóa) | Tải lại danh sách tài liệu |
 | `NO_CONTEXT` | 422 | Retrieval không trả về đoạn nào đủ gần để sinh câu hỏi, hoặc môn chưa có tài liệu khi tạo đề | Gợi ý tải thêm tài liệu hoặc đổi chủ đề |
-| `EXAM_GENERATION_FAILED` | 502 | Quality gate chỉ giữ được dưới 4 câu hợp lệ sau khi sinh đề phủ toàn bộ | Thử tạo đề lại; kiểm tra tài liệu và cấu hình model |
+| `EXAM_GENERATION_FAILED` | 502 | Quality gate chỉ giữ được dưới 10 câu hợp lệ sau khi sinh đề | Thử tạo đề lại (câu đã sinh vẫn được lưu); kiểm tra tài liệu và cấu hình model |
 | `QUESTION_NOT_FOUND` | 404 | `question_id` không có trong ngân hàng câu hỏi | Quay lại danh sách câu hỏi |
 | `DUPLICATE_QUESTION` | 409 | Câu hỏi trùng ID hoặc trùng stem trong cùng môn | Bỏ qua và sinh batch mới |
 | `QUESTION_NOT_EDITABLE` | 409 | Cố sửa câu đã `accepted`/`rejected` | Chỉ sửa câu `draft`; dùng endpoint review để đổi trạng thái |
@@ -208,7 +208,7 @@ uvicorn backend.app:app --reload --port 8000
 | `PATCH` | `/api/questions/{question_id}` | `{"question"?, "options"?: [str], "correct_option_id"?, "explanation"?, "difficulty"?, "bloom_level"?, "evidence_quote"?}` | Sửa câu `draft` rồi validate lại; 409 `QUESTION_NOT_EDITABLE` nếu đã duyệt |
 | `PATCH` | `/api/questions/{question_id}/review` | `{"status": "accepted"\|"rejected"}` | Câu `accepted` bắt buộc có `source_refs` |
 | `POST` | `/api/courses/{course_id}/diagnostics` | `{"learner_id": str, "question_count": 8}` | Tạo bài kiểm tra thích ứng, trả câu hỏi đầu tiên (201) |
-| `POST` | `/api/courses/{course_id}/exams` | `{"learner_id": str?, "question_count": 10-50?, "language": "vi"\|"en"?}` | Luồng học sinh: sinh đề phủ toàn bộ tài liệu, đủ 6 mức Bloom, mở phiên tuyến tính dễ → khó (201) |
+| `POST` | `/api/courses/{course_id}/exams` | `{"learner_id": str?, "question_count": 10-50?, "language": "vi"\|"en"?}` | Luồng học sinh: sinh đề trải đều trên tài liệu, đủ 6 mức Bloom, mở phiên tuyến tính dễ → khó (201) |
 | `GET` | `/api/diagnostics/{session_id}` | — | Xem lại phiên đang làm (không phát lại feedback) |
 | `POST` | `/api/diagnostics/{session_id}/answers` | `{"question_id": str, "selected_option_id": "A"\|null}` | Chấm câu hiện tại, trả feedback + câu kế tiếp hoặc kết quả |
 | `GET` | `/api/courses/{course_id}/profile` | `?learner_id=...` | Hồ sơ mastery theo chủ đề và gợi ý hành động |
@@ -340,7 +340,7 @@ Dịch vụ nằm ở `backend/learning.py` và hỗ trợ hai chiến lược d
 endpoint trả lời:
 
 - `adaptive` — bài kiểm tra đầu vào ngắn, giữ để tương thích API cũ.
-- `linear` — đề phủ toàn bộ tài liệu, dễ → khó, do `POST /exams` mở (mục 7.5).
+- `linear` — đề trải đều trên tài liệu, dễ → khó, do `POST /exams` mở (mục 7.5).
 
 Phần dưới mô tả chiến lược `adaptive`; chiến lược `linear` chỉ khác cách chọn
 thứ tự câu, còn feedback, chấm điểm và hồ sơ năng lực dùng chung.
@@ -542,11 +542,11 @@ Các `action` có thể có: `start_diagnostic`, `practice_topic`, `review`,
 `advance`. `question_ids` là danh sách câu gợi ý (tối đa 5) để frontend mở
 phiên luyện tập ngay, tránh bắt người học tự chọn lại.
 
-### 7.5. Đề kiểm tra phủ toàn bộ tài liệu & thang nhận thức
+### 7.5. Đề kiểm tra trải đều trên tài liệu & thang nhận thức
 
 Đây là luồng học sinh dùng trong UI 3 tab (Không gian học → Bài kiểm tra →
-Kết quả học tập). Endpoint gộp ba việc: lấy toàn bộ đoạn tài liệu, sinh đề theo
-blueprint 6 mức Bloom, và mở luôn phiên làm bài tuyến tính.
+Kết quả học tập). Endpoint gộp ba việc: lấy mẫu đều các đoạn tài liệu, sinh đề
+theo blueprint 6 mức Bloom, và mở luôn phiên làm bài tuyến tính.
 
 ```http
 POST /api/courses/{course_id}/exams
@@ -593,7 +593,8 @@ Response `data` (201):
   ],
   "coverage": {
     "documents": 2,
-    "chunks_sampled": 48,
+    "chunks_total": 120,
+    "chunks_sampled": 50,
     "chunks_planned": 36,
     "chunks_used": 36,
     "questions_planned": 36,
@@ -619,7 +620,13 @@ Response `data` (201):
   kho của môn để bù chỗ trống; `questions_fallback` là số câu chỉ dùng cho đề
   hiện tại (có thể trùng stem với kho) để không đoạn tài liệu nào bị bỏ sót;
   `questions_total = questions_generated + questions_reused + questions_fallback`.
-  Dưới 4 câu hợp lệ trả `502 EXAM_GENERATION_FAILED` kèm `details` để chẩn đoán.
+  Dưới 10 câu hợp lệ trả `502 EXAM_GENERATION_FAILED` kèm `details` để chẩn đoán;
+  các câu đã sinh trước lỗi vẫn được lưu vào kho để lần tạo đề sau tái sử dụng.
+- `chunks_total` là tổng số đoạn của môn trước khi lấy mẫu. Đề chỉ lấy tối đa 50
+  đoạn (`chunks_sampled = min(chunks_total, 50)`) và mỗi câu vẫn phải trích đúng
+  nguồn được giao, nên `chunks_used` có thể nhỏ hơn `chunks_total` với tài liệu
+  dài. UI phải hiển thị `chunks_used/chunks_total`, không phải
+  `chunks_used/chunks_sampled`, để không báo sai "phủ toàn bộ".
 - Mỗi câu được giao một `source_id` cụ thể trong prompt và quality gate bắt buộc
   câu đó trích đúng nguồn (bằng chứng phải nằm trong chính nguồn được giao), nên
   `chunks_used` phản ánh số đoạn thực sự có câu hỏi. Sau lượt sinh chính, hệ
@@ -634,7 +641,8 @@ Response `data` (201):
   được giữ nguyên, không nhảy độ khó như chiến lược `adaptive`.
 - Kết quả cuối có `cognitive`: **luôn đủ 6 tầng** (tầng không có câu hỏi có
   `attempts = 0`, `level = "unknown"`) và `cognitive_level` là tầng cao nhất đạt
-  tỷ lệ đúng ≥ 60%; nếu không tầng nào đạt, trả tầng thấp nhất đã làm.
+  tỷ lệ đúng ≥ 60% với **tối thiểu 2 câu**; nếu không tầng nào đủ điều kiện, trả
+  `null` (UI hiển thị "Chưa đủ dữ liệu") thay vì gán một tầng may mắn.
 - Hồ sơ `GET /profile` cộng dồn cả `cognitive` và `cognitive_level` qua các đề,
   nên tab Kết quả học tập không cần lưu lịch sử riêng ở trình duyệt.
 - Phiên làm bài vẫn nằm trong RAM: backend restart sẽ mất phiên đang làm, nhưng

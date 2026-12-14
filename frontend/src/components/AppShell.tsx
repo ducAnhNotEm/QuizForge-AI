@@ -189,7 +189,7 @@ export function AppShell({
               <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary-fixed text-[10px] font-bold text-primary">
                 2
               </span>
-              Tạo một đề phủ toàn bộ tài liệu.
+              Tạo một đề trải đều trên tài liệu.
             </li>
             <li className="flex gap-2">
               <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary-fixed text-[10px] font-bold text-primary">
