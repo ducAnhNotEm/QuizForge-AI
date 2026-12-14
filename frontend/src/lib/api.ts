@@ -81,7 +81,7 @@ export function getErrorHint(
     case "DIAGNOSTIC_QUESTION_MISMATCH":
       return "Câu trả lời không khớp với câu hỏi đang hiển thị. Tải lại phiên kiểm tra rồi thử lại.";
     case "EXAM_GENERATION_FAILED":
-      return "Mô hình chưa sinh đủ câu hỏi đạt chuẩn. Hãy thử tạo đề lại; nếu vẫn lỗi, kiểm tra tài liệu đã tải lên.";
+      return "Đề chưa đủ 10 câu. Những câu đã sinh được lưu lại; bấm tạo đề lần nữa để dùng tiếp, hoặc kiểm tra tài liệu và kết nối LLM.";
     default:
       return "Vui lòng kiểm tra kết nối backend FastAPI tại cổng 8000.";
   }

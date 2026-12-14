@@ -77,7 +77,7 @@ Chạy test (không cần mạng, không cần Chroma):
 python -m pytest -q
 ```
 
-Luồng MVP đã nối: tạo môn → tải tài liệu → tạo đề phủ toàn bộ tài liệu (10–50
+Luồng MVP đã nối: tạo môn → tải tài liệu → tạo đề trải đều trên tài liệu (10–50
 câu, đủ 6 mức Bloom, dễ → khó) → làm bài → xem kết quả theo mức nhận thức.
 Giao diện học sinh chỉ còn 3 tab: **Không gian học**, **Bài kiểm tra**, **Kết quả
 học tập**. Các API sinh câu hỏi/duyệt câu hỏi cũ vẫn tồn tại cho kho câu hỏi nội

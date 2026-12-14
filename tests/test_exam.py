@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import AppServices, create_app
 from backend.catalog import CourseCatalog
-from backend.llm_client import LLMResponse
+from backend.llm_client import LLMResponse, LLMTransientError
 from backend.question_bank import InMemoryQuestionBank
 from backend.schemas import (
     BloomLevel,
@@ -64,9 +64,13 @@ class ExamLLM:
         self.fail_first = fail_first
         self.fail_all = False
         self.fail_until = 0
+        self.raise_calls: set[int] = set()
+        self.return_counts: dict[int, int] = {}
 
     async def generate(self, payload):
         self.calls += 1
+        if self.calls in self.raise_calls:
+            raise LLMTransientError(f"temporary provider failure on call {self.calls}")
         if self.fail_all or self.calls <= self.fail_until:
             content = json.dumps(
                 {"questions": [], "refusal_reason": ""}, ensure_ascii=False
@@ -82,6 +86,7 @@ class ExamLLM:
         user = payload.messages[-1]["content"]
         match = re.search(r"Số câu hỏi cần sinh:\s*(\d+)", user)
         count = int(match.group(1)) if match else 1
+        count = self.return_counts.get(self.calls, count)
         assigned_sources = re.findall(r"Nguồn bắt buộc:\s*(S\d+)", user)
         questions = []
         for index in range(count):
@@ -160,13 +165,13 @@ def fake_index_document(document, *, doc_id, course_id, **kwargs):
     ]
 
 
-def make_client(llm=None):
+def make_client(llm=None, chunks=None):
     services = AppServices(
         courses=CourseCatalog(),
         questions=InMemoryQuestionBank(),
         parse_document=fake_parse_document,
         index_document=fake_index_document,
-        retriever=BoomRetriever(CHUNKS),
+        retriever=BoomRetriever(chunks if chunks is not None else CHUNKS),
         llm_client=llm or ExamLLM(),
     )
     return TestClient(create_app(services)), services
@@ -216,7 +221,7 @@ def test_exam_generation_covers_document_and_all_bloom_tiers():
 
 
 def test_linear_exam_serves_easy_to_hard_and_reports_cognitive_result():
-    client, _ = make_client()
+    client, services = make_client()
     course_id = create_course_with_document(client)
 
     created = client.post(f"/api/courses/{course_id}/exams", json={}).json()["data"]
@@ -224,11 +229,13 @@ def test_linear_exam_serves_easy_to_hard_and_reports_cognitive_result():
     sequence = [session["question"]["bloom_level"]]
 
     while session["status"] == "in_progress":
+        question_id = session["question"]["id"]
+        correct_option = services.questions.get(question_id).correct_option_id
         answer = client.post(
             f"/api/diagnostics/{session['session_id']}/answers",
             json={
-                "question_id": session["question"]["id"],
-                "selected_option_id": "A",
+                "question_id": question_id,
+                "selected_option_id": correct_option,
             },
         )
         assert answer.status_code == 200
@@ -343,3 +350,56 @@ def test_exam_requires_indexed_material():
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "NO_CONTEXT"
+
+
+def test_exam_reports_total_chunks_beyond_the_fifty_question_cap():
+    many = [make_chunk(index) for index in range(60)]
+    client, _ = make_client(chunks=many)
+    course_id = create_course_with_document(client)
+
+    response = client.post(f"/api/courses/{course_id}/exams", json={})
+
+    assert response.status_code == 201
+    coverage = response.json()["data"]["coverage"]
+    assert coverage["chunks_total"] == 60
+    assert coverage["questions_planned"] == 50
+    assert coverage["questions_total"] == 50
+    # The UI must be able to say 50/60, not 50/50.
+    assert coverage["chunks_used"] < coverage["chunks_total"]
+
+
+def test_one_failed_batch_keeps_the_rest_of_the_exam():
+    llm = ExamLLM()
+    # The first main batch succeeds; every later main/repair call fails.
+    llm.raise_calls = set(range(2, 20))
+    client, services = make_client(llm)
+    course_id = create_course_with_document(client)
+
+    response = client.post(f"/api/courses/{course_id}/exams", json={})
+
+    assert response.status_code == 201
+    coverage = response.json()["data"]["coverage"]
+    assert coverage["questions_planned"] == 12
+    assert coverage["questions_total"] == 10
+    assert coverage["chunks_used"] == 10
+    assert coverage["failed_batches"] >= 1
+    assert len(services.questions.list(course_id)) == 10
+
+
+def test_failed_exam_keeps_questions_generated_before_the_error():
+    llm = ExamLLM()
+    # First batch returns only 5 of the 10 planned questions, then every later
+    # call fails. The exam is still too short, but those 5 must not be lost.
+    llm.return_counts = {1: 5}
+    llm.raise_calls = set(range(2, 20))
+    client, services = make_client(llm)
+    course_id = create_course_with_document(client)
+
+    response = client.post(f"/api/courses/{course_id}/exams", json={})
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "EXAM_GENERATION_FAILED"
+    assert error["details"]["stored"] == 5
+    assert error["details"]["minimum"] == 10
+    assert len(services.questions.list(course_id)) == 5

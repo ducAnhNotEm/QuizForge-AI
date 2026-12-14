@@ -249,6 +249,7 @@ export interface ExamBlueprintItem {
 
 export interface ExamCoverage {
   documents: number;
+  chunks_total: number;
   chunks_sampled: number;
   chunks_planned: number;
   chunks_used: number;

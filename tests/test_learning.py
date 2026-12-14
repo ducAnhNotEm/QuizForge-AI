@@ -5,10 +5,17 @@ from fastapi.testclient import TestClient
 from backend.app import AppServices, create_app
 from backend.catalog import CourseCatalog
 from backend.concepts import ConceptCatalog, ConceptRecord, make_concept_id
+from backend.learning import (
+    LINEAR_STRATEGY,
+    LearningService,
+    _cognitive_level,
+)
 from backend.question_bank import InMemoryQuestionBank
 from backend.schemas import (
     BloomLevel,
+    CognitiveMastery,
     DifficultyLevel,
+    LearnerLevel,
     OptionItem,
     QuestionStatus,
     TargetMCQuestion,
@@ -464,3 +471,74 @@ def test_result_lists_all_six_cognitive_tiers_even_when_some_are_untested():
     assert result["cognitive"][0]["attempts"] == 4
     assert all(item["attempts"] == 0 for item in result["cognitive"][1:])
     assert result["cognitive_level"] == "remember"
+
+
+def test_linear_exam_preserves_the_order_passed_by_the_route():
+    questions = [
+        build_question("course", 1, difficulty="hard", bloom="remember"),
+        build_question("course", 2, difficulty="easy", bloom="understand"),
+        build_question("course", 3, difficulty="easy", bloom="create"),
+        build_question("course", 4, difficulty="medium", bloom="apply"),
+    ]
+    route_order = [questions[0], questions[1], questions[3], questions[2]]
+    service = LearningService()
+
+    session = service.start_diagnostic(
+        course_id="course",
+        learner_id="learner",
+        questions=questions,
+        question_count=4,
+        strategy=LINEAR_STRATEGY,
+        question_ids=[question.id for question in route_order],
+    )
+
+    served = []
+    while session.status == "in_progress":
+        served.append(session.question.bloom_level.value)
+        session = service.answer(
+            session_id=session.session_id,
+            question_id=session.question.id,
+            selected_option_id="A",
+        )
+
+    assert served == ["remember", "understand", "apply", "create"]
+
+
+def cognitive_item(level, attempts, correct):
+    return CognitiveMastery(
+        bloom_level=level,
+        name=level.value,
+        attempts=attempts,
+        correct=correct,
+        mastery=correct / attempts if attempts else 0.0,
+        level=LearnerLevel.NEEDS_SUPPORT,
+    )
+
+
+def test_cognitive_level_requires_evidence_and_never_invents_a_low_tier():
+    assert _cognitive_level(
+        [
+            cognitive_item(BloomLevel.REMEMBER, 3, 0),
+            cognitive_item(BloomLevel.CREATE, 1, 1),
+        ]
+    ) is None
+
+    assert (
+        _cognitive_level(
+            [
+                cognitive_item(BloomLevel.REMEMBER, 3, 3),
+                cognitive_item(BloomLevel.CREATE, 1, 1),
+            ]
+        )
+        == BloomLevel.REMEMBER
+    )
+
+    assert (
+        _cognitive_level(
+            [
+                cognitive_item(BloomLevel.REMEMBER, 3, 3),
+                cognitive_item(BloomLevel.CREATE, 2, 2),
+            ]
+        )
+        == BloomLevel.CREATE
+    )

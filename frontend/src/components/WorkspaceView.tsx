@@ -202,7 +202,7 @@ export function WorkspaceView({
           </div>
           <p className="mt-0.5 text-sm text-on-surface-variant">
             {course.description ||
-              "Tải tài liệu lên một lần, sau đó tạo đề kiểm tra phủ toàn bộ nội dung."}
+              "Tải tài liệu lên một lần, sau đó tạo đề kiểm tra trải đều trên nội dung (tối đa 50 câu)."}
           </p>
         </div>
 
@@ -390,12 +390,18 @@ export function WorkspaceView({
               </div>
               <p className="mt-1 text-xs text-on-surface-variant">
                 {lastCoverage.questions_total} câu · phủ{" "}
-                {lastCoverage.chunks_used}/{lastCoverage.chunks_sampled} đoạn tài
+                {lastCoverage.chunks_used}/{lastCoverage.chunks_total} đoạn tài
                 liệu · {lastCoverage.documents} tài liệu
                 {lastCoverage.questions_reused > 0
                   ? ` · ${lastCoverage.questions_reused} câu tái sử dụng`
                   : ""}
               </p>
+              {lastCoverage.chunks_sampled < lastCoverage.chunks_total && (
+                <p className="mt-0.5 text-[11px] text-on-surface-variant">
+                  Đề giới hạn số câu nên chỉ lấy mẫu{" "}
+                  {lastCoverage.chunks_sampled}/{lastCoverage.chunks_total} đoạn.
+                </p>
+              )}
             </section>
           )}
         </div>
@@ -424,8 +430,8 @@ export function WorkspaceView({
             </div>
 
             <p className="mt-4 text-sm leading-relaxed text-on-surface-variant">
-              Một đề duy nhất đi từ câu dễ đến câu khó, phủ toàn bộ tài liệu đã
-              tải lên thay vì chỉ vài câu trung bình.
+              Một đề duy nhất đi từ câu dễ đến câu khó, trải đều câu hỏi trên tài
+              liệu đã tải lên (tối đa 50 câu) thay vì chỉ vài câu trung bình.
             </p>
 
             <div className="mt-4 space-y-2">

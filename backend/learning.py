@@ -69,6 +69,9 @@ MAX_DIAGNOSTIC_QUESTIONS = 12
 # it samples every indexed chunk once (up to the cap) so the result reflects the
 # whole document instead of a small medium-difficulty slice.
 MAX_EXAM_QUESTIONS = 60
+# A tier needs more than one answer before it can describe the learner. A single
+# lucky "create" answer must not outrank a tier with real evidence.
+MIN_COGNITIVE_TIER_ATTEMPTS = 2
 MAX_RECOMMENDED_QUESTIONS = 5
 
 LINEAR_STRATEGY = "linear"
@@ -445,10 +448,20 @@ class LearningService:
             raise DiagnosticNotReadyError(len(pool), MIN_DIAGNOSTIC_POOL)
 
         if strategy == LINEAR_STRATEGY:
+            # The exam route already sorted the blueprint and passes its IDs.
+            # Preserve that order: sorting by difficulty first would move a
+            # reused "remember hard" question behind an "apply medium" one and
+            # break the easy -> hard Bloom ramp.
+            order = {
+                question_id: index
+                for index, question_id in enumerate(question_ids or ())
+                if question_id
+            }
             pool.sort(
                 key=lambda item: (
-                    _DIFFICULTY_ORDER[item.question.difficulty],
+                    order.get(item.question.id, len(order)),
                     _BLOOM_ORDER[item.question.bloom_level],
+                    _DIFFICULTY_ORDER[item.question.difficulty],
                     item.question.created_at,
                     item.question.id,
                 )
@@ -1004,17 +1017,21 @@ def _confidence(
 def _cognitive_level(
     breakdown: Sequence[CognitiveMastery],
 ) -> Optional[BloomLevel]:
-    """Highest Bloom tier the learner handles at a passing rate.
+    """Highest Bloom tier the learner handles with enough evidence.
 
-    A tier counts as mastered at 60% accuracy. When no tier reaches that bar,
-    the lowest attempted tier is still a more honest label than ``None``.
+    A tier counts as mastered only when it has at least
+    ``MIN_COGNITIVE_TIER_ATTEMPTS`` answers and 60% accuracy. Without that
+    floor, one lucky ``create`` answer reported "Sáng tạo" while 0/3 correct
+    answers still reported "Nhận biết"; when no tier qualifies, ``None`` is the
+    honest answer.
     """
-    attempted = [item for item in breakdown if item.attempts > 0]
-    if not attempted:
-        return None
-    mastered = [item for item in attempted if item.mastery >= 0.60]
+    mastered = [
+        item
+        for item in breakdown
+        if item.attempts >= MIN_COGNITIVE_TIER_ATTEMPTS and item.mastery >= 0.60
+    ]
     if not mastered:
-        return min(attempted, key=lambda item: _BLOOM_ORDER[item.bloom_level]).bloom_level
+        return None
     return max(mastered, key=lambda item: _BLOOM_ORDER[item.bloom_level]).bloom_level
 
 

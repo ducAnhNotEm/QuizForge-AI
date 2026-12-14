@@ -258,6 +258,7 @@ export function ResultsView({
               </div>
               <p className="mt-0.5 text-xs text-on-surface-variant">
                 Mỗi tầng cho biết bạn đã trả lời đúng bao nhiêu câu ở mức đó.
+                Mức đạt được chỉ tính tầng có tối thiểu 2 câu trả lời.
               </p>
               <div className="mt-4 space-y-2">
                 {cognitive.length === 0 ? (
