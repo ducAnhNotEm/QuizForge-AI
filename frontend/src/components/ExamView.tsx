@@ -293,9 +293,11 @@ export function ExamView({
 
   // 1. Post-answer feedback (also shown after the final question).
   if (feedback && showFeedback) {
-    const correctOption = question?.options.find(
-      (option) => option.id === feedback.correct_option_id
-    );
+    const correctOptionText =
+      feedback.correct_option_text ??
+      question?.options.find((option) => option.id === feedback.correct_option_id)
+        ?.text ??
+      "";
     return (
       <div className="mx-auto max-w-3xl space-y-5">
         {header}
@@ -337,7 +339,7 @@ export function ExamView({
               </p>
               <p className="mt-1 text-sm font-semibold text-on-surface">
                 {feedback.correct_option_id}.
-                {correctOption ? ` ${correctOption.text}` : ""}
+                {correctOptionText ? ` ${correctOptionText}` : ""}
               </p>
             </div>
             <div>

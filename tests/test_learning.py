@@ -381,6 +381,37 @@ def test_all_correct_answers_produce_an_advanced_recommendation():
     assert len(result["recommendation"]["question_ids"]) == 5
 
 
+def test_final_feedback_keeps_the_correct_option_text():
+    client, services, course_id, _ = setup(
+        [{"difficulty": "medium"} for _ in range(4)]
+    )
+
+    session = start(client, course_id, question_count=4).json()["data"]
+    last_question = None
+    last_feedback = None
+    while session["status"] == "in_progress":
+        last_question = services.questions.get(session["question"]["id"])
+        session = answer(client, services, session).json()["data"]
+        last_feedback = session["feedback"]
+
+    assert session["question"] is None
+    assert last_feedback is not None
+    expected_correct = next(
+        option.text
+        for option in last_question.options
+        if option.id == last_feedback["correct_option_id"]
+    )
+    expected_selected = next(
+        option.text
+        for option in last_question.options
+        if option.id == last_feedback["selected_option_id"]
+    )
+    # The completion response sets ``question`` to null; the feedback must stay
+    # self-contained so the UI can still render the full answer text.
+    assert last_feedback["correct_option_text"] == expected_correct
+    assert last_feedback["selected_option_text"] == expected_selected
+
+
 def test_all_wrong_answers_recommend_practising_the_weak_topic():
     client, services, course_id, _ = setup(
         [{"difficulty": "medium", "concept_ids": ["sorting"]} for _ in range(6)]

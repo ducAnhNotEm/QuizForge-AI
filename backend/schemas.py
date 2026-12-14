@@ -850,6 +850,21 @@ class DiagnosticFeedback(BaseModel):
     is_correct: bool
     selected_option_id: Optional[OptionId] = None
     correct_option_id: CorrectOptionId
+    correct_option_text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1)
+    ] = Field(
+        description=(
+            "Display text of the correct option. Kept in the feedback so the "
+            "final answer remains readable after ``question`` becomes null."
+        )
+    )
+    selected_option_text: Optional[str] = Field(
+        default=None,
+        description=(
+            "Display text of the learner's selected option; null when the "
+            "question was skipped."
+        ),
+    )
     explanation: str
     evidence_quote: Optional[str] = None
     difficulty: DifficultyLevel

@@ -428,6 +428,8 @@ Response có cùng cấu trúc `DiagnosticSession`, thêm `feedback` và (nếu 
     "is_correct": false,
     "selected_option_id": "B",
     "correct_option_id": "A",
+    "correct_option_text": "Nội dung đầy đủ của đáp án đúng",
+    "selected_option_text": "Nội dung phương án người học đã chọn",
     "explanation": "...",
     "evidence_quote": "...",
     "difficulty": "medium",
@@ -440,6 +442,10 @@ Response có cùng cấu trúc `DiagnosticSession`, thêm `feedback` và (nếu 
   "result": null
 }
 ```
+
+- `feedback.correct_option_text` luôn kèm nội dung đáp án đúng, kể cả khi
+  `question = null` ở câu cuối; `selected_option_text` là `null` nếu người học
+  chọn "Tôi không biết".
 
 Khi câu cuối được trả lời, `question = null` và `result` xuất hiện:
 

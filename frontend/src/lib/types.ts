@@ -139,6 +139,8 @@ export interface DiagnosticFeedback {
   is_correct: boolean;
   selected_option_id: OptionId | null;
   correct_option_id: OptionId;
+  correct_option_text?: string | null;
+  selected_option_text?: string | null;
   explanation: string;
   evidence_quote?: string | null;
   difficulty: DifficultyLevel;
