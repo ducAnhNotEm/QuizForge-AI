@@ -31,7 +31,7 @@ from backend.schemas import (
     RetrievedChunk,
 )
 
-PROMPT_VERSION = "mcq-v1.4"
+PROMPT_VERSION = "mcq-v1.5"
 MAX_MISCONCEPTIONS = 5
 MAX_PROMPT_CONCEPTS = 8
 
@@ -143,6 +143,7 @@ RESPONSE_SCHEMA: dict = {
                     },
                     "source_ids": {"type": "array", "items": {"type": "string"}},
                     "evidence_quote": {"type": "string"},
+                    "plan_index": {"type": "integer", "minimum": 1},
                 },
                 "required": [
                     "question",
@@ -171,6 +172,7 @@ Chỉ trả về MỘT đối tượng JSON hợp lệ, không lời dẫn, khô
 - "options": đúng 4 chuỗi theo thứ tự A, B, C, D; không có tiền tố "A.", "B."...
 - "correct_option_id": "A", "B", "C" hoặc "D" — ID của đáp án đúng, khớp với vị trí trong "options" (A = phần tử đầu tiên).
 - "distractor_rationales": đúng 3 phần tử, mỗi phần tử ứng với một đáp án sai; "option_id" là "A", "B", "C" hoặc "D" và không được trùng "correct_option_id".
+- "plan_index": chỉ dùng khi đề có "KẾ HOẠCH NHẬN THỨC": số thứ tự 1-based của mục kế hoạch mà câu hỏi thực hiện; bắt buộc, không trùng và không vượt quá số mục.
 - "refusal_reason": chuỗi rỗng "" khi sinh được đủ câu hỏi.
 
 Ví dụ dưới đây chỉ minh họa ĐỊNH DẠNG với một chủ đề không liên quan; không dùng nội dung của nó:
@@ -181,7 +183,7 @@ Ví dụ dưới đây chỉ minh họa ĐỊNH DẠNG với một chủ đề k
 {"option_id": "A", "rationale": "Nhầm với sản phẩm khí cây thải ra."},
 {"option_id": "C", "rationale": "Nhầm vì nitơ chiếm phần lớn không khí nhưng không phải nguyên liệu của quang hợp."},
 {"option_id": "D", "rationale": "Nhầm với nước, vốn được hấp thụ qua rễ chứ không từ không khí."}],
-"source_ids": ["S1"], "evidence_quote": "Cây lấy khí cacbonic từ không khí."}],
+"source_ids": ["S1"], "evidence_quote": "Cây lấy khí cacbonic từ không khí.", "plan_index": 1}],
 "refusal_reason": ""}
 
 Khi từ chối hoặc chỉ sinh được một phần: {"questions": [], "refusal_reason": "<lý do ngắn gọn>"}."""
@@ -276,6 +278,11 @@ def _build_user_prompt(
                 "- Với câu có 'Nguồn bắt buộc', source_ids phải chứa đúng "
                 "nguồn đó và evidence_quote phải trích nguyên văn từ nguồn đó."
             )
+        lines += [
+            "- Mỗi câu phải có \"plan_index\" là số thứ tự 1-based của mục kế "
+            "hoạch mà câu hỏi thực hiện; không bỏ trống và không lặp lại.",
+            f"- Chỉ sinh đúng {count} câu, không sinh thêm câu ngoài kế hoạch.",
+        ]
     else:
         lines += [
             f"- Mức nhận thức Bloom ({bloom.value}): {BLOOM_GUIDANCE[bloom]}",

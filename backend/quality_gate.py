@@ -165,6 +165,66 @@ def _source_ids(raw_question: dict[str, Any]) -> Optional[list[str]]:
     return list(dict.fromkeys(str(source_id) for source_id in value))
 
 
+def _coerce_plan_index(value: Any) -> Optional[int]:
+    """Convert a 1-based ``plan_index`` into a 0-based list position."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value - 1
+    if isinstance(value, float) and value.is_integer():
+        return int(value) - 1
+    if isinstance(value, str) and value.strip():
+        try:
+            return int(value.strip()) - 1
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_plan_position(
+    raw_question: dict[str, Any],
+    index: int,
+    plan: Sequence[tuple[Any, ...]],
+    used: set[int],
+    source_ids: Optional[Sequence[str]],
+) -> tuple[Optional[int], Optional[str]]:
+    """Find the blueprint slot a raw question implements.
+
+    The model is asked to echo ``plan_index`` (1-based). When it omits the
+    field, a unique source match is the strongest fallback because the plan
+    pins every question to a chunk; plain list position is the last resort.
+    This keeps tiers correct when the model skips or reorders a plan item
+    instead of silently shifting every later question by one slot.
+    """
+    if raw_question.get("plan_index") is not None:
+        position = _coerce_plan_index(raw_question.get("plan_index"))
+        if position is None:
+            return None, "plan_index must be an integer"
+        if position < 0 or position >= len(plan):
+            return None, f"plan_index must be between 1 and {len(plan)}"
+        if position in used:
+            return None, f"duplicate plan_index {position + 1}"
+        return position, None
+
+    cited = set(source_ids or ())
+    candidates = [
+        position
+        for position in range(len(plan))
+        if position not in used
+        and len(plan[position]) > 2
+        and plan[position][2]
+        and plan[position][2] in cited
+    ]
+    if len(candidates) == 1:
+        return candidates[0], None
+    if index < len(plan) and index not in used:
+        return index, None
+    for position in range(len(plan)):
+        if position not in used:
+            return position, None
+    return None, "no plan slot left for this extra question"
+
+
 def _reject(index: int, reason: str, raw: dict[str, Any]) -> RejectedQuestion:
     return RejectedQuestion(index=index, reason=reason, raw=raw)
 
@@ -218,6 +278,7 @@ def validate_generated_questions(
 
     accepted: list[TargetMCQuestion] = []
     rejected: list[RejectedQuestion] = []
+    used_plan_positions: set[int] = set()
 
     for index, raw_question in enumerate(raw_questions):
         if not isinstance(raw_question, dict):
@@ -234,15 +295,32 @@ def validate_generated_questions(
             rejected.append(_reject(index, "duplicate question stem", raw_question))
             continue
 
+        source_ids = _source_ids(raw_question)
         planned_bloom, planned_difficulty = bloom_level, difficulty
         expected_source_id: Optional[str] = None
-        if question_plan is not None and index < len(question_plan):
-            entry = question_plan[index]
+        plan_position: Optional[int] = None
+        if question_plan is not None:
+            plan_position, plan_error = _resolve_plan_position(
+                raw_question,
+                index,
+                question_plan,
+                used_plan_positions,
+                source_ids,
+            )
+            if plan_error is not None or plan_position is None:
+                rejected.append(
+                    _reject(
+                        index,
+                        plan_error or "question does not match a plan slot",
+                        raw_question,
+                    )
+                )
+                continue
+            entry = question_plan[plan_position]
             planned_bloom, planned_difficulty = entry[0], entry[1]
             if len(entry) > 2 and entry[2]:
                 expected_source_id = str(entry[2]).strip() or None
 
-        source_ids = _source_ids(raw_question)
         if require_evidence:
             if source_ids is None or not source_ids:
                 rejected.append(
@@ -340,6 +418,10 @@ def validate_generated_questions(
             continue
 
         seen_stems.add(normalized_stem)
+        if plan_position is not None:
+            # Only a question that survives every check consumes its slot, so a
+            # rejected attempt does not block a later valid one.
+            used_plan_positions.add(plan_position)
         accepted.append(question)
 
     return QualityGateResult(

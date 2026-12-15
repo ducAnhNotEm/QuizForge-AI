@@ -66,6 +66,8 @@ class ExamLLM:
         self.fail_until = 0
         self.raise_calls: set[int] = set()
         self.return_counts: dict[int, int] = {}
+        self.emit_plan_index = False
+        self.skip_plan_by_call: dict[int, set[int]] = {}
 
     async def generate(self, payload):
         self.calls += 1
@@ -88,44 +90,63 @@ class ExamLLM:
         count = int(match.group(1)) if match else 1
         count = self.return_counts.get(self.calls, count)
         assigned_sources = re.findall(r"Nguồn bắt buộc:\s*(S\d+)", user)
+        plan = []
+        for line in user.splitlines():
+            item = re.match(r"\s*(\d+)\. Bloom ", line)
+            if not item:
+                continue
+            source_match = re.search(r"Nguồn bắt buộc: (S\d+)", line)
+            plan.append(
+                (
+                    int(item.group(1)),
+                    source_match.group(1) if source_match else "S1",
+                )
+            )
+        skipped = self.skip_plan_by_call.get(self.calls, set())
+        if plan:
+            slots = [item for item in plan if item[0] not in skipped][:count]
+        else:
+            slots = [
+                (
+                    index + 1,
+                    assigned_sources[index] if index < len(assigned_sources) else "S1",
+                )
+                for index in range(count)
+            ]
         questions = []
-        for index in range(count):
+        for index, (plan_index, source) in enumerate(slots):
             self.counter += 1
             number = self.counter
-            source = (
-                assigned_sources[index]
-                if index < len(assigned_sources)
-                else "S1"
-            )
             evidence = (
                 "nội dung bịa đặt"
                 if self.fail_first and self.calls == 1 and index == 0
                 else EVIDENCE
             )
-            questions.append(
-                {
-                    "question": (
-                        f"Điều kiện số {number} của tìm kiếm nhị phân là gì?"
-                    ),
-                    "options": [
-                        "Mảng đã được sắp xếp",
-                        "Mảng có kích thước lũy thừa của 2",
-                        "Mảng không có phần tử trùng lặp",
-                        "Mảng được lưu trên bộ nhớ ngoài",
-                    ],
-                    "correct_option_id": "A",
-                    "explanation": (
-                        "Tìm kiếm nhị phân chỉ đúng khi mảng đã được sắp xếp."
-                    ),
-                    "distractor_rationales": [
-                        {"option_id": "B", "rationale": "Kích thước không bắt buộc."},
-                        {"option_id": "C", "rationale": "Trùng lặp không phá điều kiện."},
-                        {"option_id": "D", "rationale": "Vị trí lưu trữ không liên quan."},
-                    ],
-                    "source_ids": [source],
-                    "evidence_quote": evidence,
-                }
-            )
+            question = {
+                "question": (
+                    f"Điều kiện số {number} của tìm kiếm nhị phân là gì?"
+                ),
+                "options": [
+                    "Mảng đã được sắp xếp",
+                    "Mảng có kích thước lũy thừa của 2",
+                    "Mảng không có phần tử trùng lặp",
+                    "Mảng được lưu trên bộ nhớ ngoài",
+                ],
+                "correct_option_id": "A",
+                "explanation": (
+                    "Tìm kiếm nhị phân chỉ đúng khi mảng đã được sắp xếp."
+                ),
+                "distractor_rationales": [
+                    {"option_id": "B", "rationale": "Kích thước không bắt buộc."},
+                    {"option_id": "C", "rationale": "Trùng lặp không phá điều kiện."},
+                    {"option_id": "D", "rationale": "Vị trí lưu trữ không liên quan."},
+                ],
+                "source_ids": [source],
+                "evidence_quote": evidence,
+            }
+            if self.emit_plan_index and plan:
+                question["plan_index"] = plan_index
+            questions.append(question)
         content = json.dumps(
             {"questions": questions, "refusal_reason": ""}, ensure_ascii=False
         )
@@ -464,6 +485,42 @@ def test_exam_reports_total_chunks_beyond_the_fifty_question_cap():
     assert coverage["questions_total"] == 50
     # The UI must be able to say 50/60, not 50/50.
     assert coverage["chunks_used"] < coverage["chunks_total"]
+
+
+def test_plan_index_keeps_tiers_aligned_when_the_model_skips_a_slot():
+    llm = ExamLLM()
+    llm.emit_plan_index = True
+    # The first batch plans ten slots; the model silently drops slot 1.
+    llm.skip_plan_by_call = {1: {1}}
+    client, services = make_client(llm)
+    course_id = create_course_with_document(client)
+
+    response = client.post(f"/api/courses/{course_id}/exams", json={})
+
+    assert response.status_code == 201
+    data = response.json()["data"]
+    coverage = data["coverage"]
+    assert coverage["questions_planned"] == 12
+    assert coverage["questions_total"] == 12
+    assert coverage["recovered_slots"] >= 1
+
+    expected = {
+        item["bloom_level"]: item["count"] for item in data["blueprint"]
+    }
+    stored = services.questions.list(course_id)
+    actual: dict[str, int] = {}
+    for question in stored:
+        level = question.bloom_level.value
+        actual[level] = actual.get(level, 0) + 1
+    assert actual == expected
+    # Slot 1 was repaired, so every planned chunk is still covered.
+    chunks = {
+        ref.chunk_id
+        for question in stored
+        for ref in question.source_refs
+        if ref.chunk_id
+    }
+    assert chunks == {f"chunk-{index}" for index in range(12)}
 
 
 def test_one_failed_batch_keeps_the_rest_of_the_exam():

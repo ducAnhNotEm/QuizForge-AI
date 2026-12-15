@@ -248,7 +248,7 @@ uvicorn backend.app:app --reload --port 8000
   "generation": {
     "provider": "ollama",
     "model": "qwen2.5",
-    "prompt_version": "mcq-v1.4",
+    "prompt_version": "mcq-v1.5",
     "source_count": 5
   }
 }
@@ -676,7 +676,7 @@ Response `data` (201):
   "generation": {
     "provider": "openai",
     "model": "deepseek-v4.1-flash",
-    "prompt_version": "mcq-v1.4"
+    "prompt_version": "mcq-v1.5"
   }
 }
 ```
@@ -688,6 +688,12 @@ Response `data` (201):
   `questions_total = questions_generated + questions_reused + questions_fallback`.
   Dưới 10 câu hợp lệ trả `502 EXAM_GENERATION_FAILED` kèm `details` để chẩn đoán;
   các câu đã sinh trước lỗi vẫn được lưu vào kho để lần tạo đề sau tái sử dụng.
+- Mỗi câu do LLM trả về mang `plan_index` (1-based) ứng với mục blueprint; quality
+  gate dùng field này để gán đúng Bloom/độ khó/nguồn, nên khi model bỏ sót hoặc
+  đảo thứ tự câu thì các câu còn lại không bị lệch tầng. Câu trùng
+  `plan_index`, `plan_index` ngoài phạm vi hoặc câu vượt quá số slot bị loại;
+  nếu model không trả `plan_index`, backend khớp theo `source_ids` duy nhất rồi
+  mới theo thứ tự.
 - `chunks_total` là tổng số đoạn của môn trước khi lấy mẫu. Đề chỉ lấy tối đa 50
   đoạn (`chunks_sampled = min(chunks_total, 50)`) và mỗi câu vẫn phải trích đúng
   nguồn được giao, nên `chunks_used` có thể nhỏ hơn `chunks_total` với tài liệu
