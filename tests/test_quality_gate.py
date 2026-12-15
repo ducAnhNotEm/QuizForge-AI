@@ -281,3 +281,139 @@ def test_question_plan_requires_evidence_from_the_assigned_source():
 
     assert result.accepted_count == 0
     assert "not found" in result.rejected[0].reason
+
+
+def test_question_plan_maps_by_plan_index_when_a_slot_is_skipped():
+    result = validate_generated_questions(
+        payload(
+            valid_question(
+                question="Câu thứ hai của kế hoạch hỏi điều gì?",
+                plan_index=2,
+                source_ids=["S2"],
+                evidence_quote="không hỗ trợ truy cập ngẫu nhiên",
+            ),
+            valid_question(
+                question="Câu thứ nhất của kế hoạch hỏi điều gì?",
+                plan_index=1,
+            ),
+        ),
+        course_id="course-1",
+        source_refs=[SOURCE, SECOND_SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[
+            (BloomLevel.REMEMBER, "easy", "S1"),
+            (BloomLevel.APPLY, "medium", "S2"),
+            (BloomLevel.CREATE, "hard", "S1"),
+        ],
+    )
+
+    assert result.accepted_count == 2
+    # Raw output order is 2 then 1; each question keeps the tier of its slot.
+    assert [question.bloom_level for question in result.questions] == [
+        BloomLevel.APPLY,
+        BloomLevel.REMEMBER,
+    ]
+    assert [question.difficulty.value for question in result.questions] == [
+        "medium",
+        "easy",
+    ]
+
+
+def test_question_plan_uses_the_matching_source_when_plan_index_is_missing():
+    result = validate_generated_questions(
+        payload(
+            valid_question(
+                question="Câu hỏi bám nguồn thứ hai của kế hoạch?",
+                source_ids=["S2"],
+                evidence_quote="không hỗ trợ truy cập ngẫu nhiên",
+            )
+        ),
+        course_id="course-1",
+        source_refs=[SOURCE, SECOND_SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[
+            (BloomLevel.REMEMBER, "easy", "S1"),
+            (BloomLevel.APPLY, "medium", "S2"),
+        ],
+    )
+
+    assert result.accepted_count == 1
+    # Positional mapping would wrongly tag this as REMEMBER.
+    assert result.questions[0].bloom_level is BloomLevel.APPLY
+
+
+def test_question_plan_rejects_duplicate_plan_index():
+    result = validate_generated_questions(
+        payload(
+            valid_question(question="Câu thứ nhất của kế hoạch?", plan_index=1),
+            valid_question(question="Câu thứ hai của kế hoạch?", plan_index=1),
+        ),
+        course_id="course-1",
+        source_refs=[SOURCE, SECOND_SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[
+            (BloomLevel.REMEMBER, "easy", "S1"),
+            (BloomLevel.APPLY, "medium", "S1"),
+        ],
+    )
+
+    assert result.accepted_count == 1
+    assert "duplicate plan_index" in result.rejected[0].reason
+
+
+def test_question_plan_rejects_an_out_of_range_plan_index():
+    result = validate_generated_questions(
+        payload(valid_question(plan_index=3)),
+        course_id="course-1",
+        source_refs=[SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[
+            (BloomLevel.REMEMBER, "easy", "S1"),
+            (BloomLevel.APPLY, "medium", "S1"),
+        ],
+    )
+
+    assert result.accepted_count == 0
+    assert "between 1 and 2" in result.rejected[0].reason
+
+
+def test_rejected_question_releases_its_plan_slot():
+    result = validate(
+        payload(
+            valid_question(
+                question="Câu đầu bị loại vì trích sai bằng chứng?",
+                plan_index=1,
+                evidence_quote="chuỗi không xuất hiện trong nguồn",
+            ),
+            valid_question(
+                question="Câu thay thế cho đúng vị trí kế hoạch?",
+                plan_index=1,
+            ),
+        ),
+        question_plan=[(BloomLevel.REMEMBER, "easy", "S1")],
+    )
+
+    assert result.accepted_count == 1
+    assert result.rejected[0].index == 0
+    assert result.questions[0].bloom_level is BloomLevel.REMEMBER
+
+
+def test_question_plan_rejects_questions_beyond_the_last_slot():
+    result = validate_generated_questions(
+        payload(
+            valid_question(question="Câu đầu tiên của kế hoạch?"),
+            valid_question(question="Câu thừa ngoài kế hoạch?"),
+        ),
+        course_id="course-1",
+        source_refs=[SOURCE],
+        bloom_level=BloomLevel.UNDERSTAND,
+        difficulty="medium",
+        question_plan=[(BloomLevel.REMEMBER, "easy", "S1")],
+    )
+
+    assert result.accepted_count == 1
+    assert "extra question" in result.rejected[0].reason

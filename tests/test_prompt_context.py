@@ -18,6 +18,7 @@ from backend.exam_context import (
 from backend.prompts import (
     MAX_PROMPT_CONCEPTS,
     PROMPT_VERSION,
+    RESPONSE_SCHEMA,
     BloomLevel,
     DifficultyLevel,
     build_mcq_prompt,
@@ -405,6 +406,28 @@ def test_prompt_is_deterministic():
     a = build_mcq_prompt(chunks_for_prompt(), "CTDL", "apply", "easy")
     b = build_mcq_prompt(list(reversed(chunks_for_prompt())), "CTDL", "apply", "easy")
     assert a.messages == b.messages
+
+
+def test_plan_prompt_requires_plan_index_and_exact_count():
+    prompt = build_mcq_prompt(
+        chunks_for_prompt(),
+        "CTDL",
+        "apply",
+        "medium",
+        count=2,
+        plan=[("remember", "easy", "S1"), ("apply", "medium", "S2")],
+    )
+    user = prompt.messages[1]["content"]
+
+    assert '"plan_index"' in user
+    assert "không sinh thêm câu ngoài kế hoạch" in user
+    item_schema = RESPONSE_SCHEMA["properties"]["questions"]["items"]
+    assert item_schema["properties"]["plan_index"] == {
+        "type": "integer",
+        "minimum": 1,
+    }
+    # The field is conditional: prompts without a plan do not need it.
+    assert "plan_index" not in item_schema["required"]
 
 
 def test_estimate_tokens_is_conservative_for_vietnamese():
