@@ -7,9 +7,10 @@ route stays thin and the behaviour is unit-testable without an LLM.
 
 The blueprint is intentionally formulaic:
 
-* Every Bloom tier is attempted when the exam has at least six questions.
-  Remaining slots are shared with weights that favour the lower tiers, because
-  a learner cannot analyse material they cannot yet remember.
+* Every unlocked Bloom tier is attempted when the exam has at least as many
+  questions as open tiers. Remaining slots are shared with weights that favour
+  the lower tiers, because a learner cannot analyse material they cannot yet
+  remember. Locked tiers receive zero questions.
 * Difficulty follows Bloom (remember/understand -> easy, apply/analyse ->
   medium, evaluate/create -> hard). The two labels measure different things,
   but a hard remember question is a contradiction in practice.
@@ -116,16 +117,39 @@ def exam_question_count(
     return max(MIN_EXAM_QUESTIONS, min(MAX_EXAM_QUESTIONS, chunk_count))
 
 
-def allocate_bloom(count: int) -> dict[BloomLevel, int]:
-    """Split ``count`` questions across the six Bloom tiers.
-
-    The largest-remainder method keeps the total exact and deterministic.
-    When ``count >= 6`` every tier receives at least one question, so no
-    cognitive level is silently skipped.
-    """
+def _levels_up_to(max_bloom_level: Optional[BloomLevel]) -> list[BloomLevel]:
+    """Return every allowed tier from remember through ``max_bloom_level``."""
     levels = list(BloomLevel)
+    if max_bloom_level is None:
+        return levels
+    limit = _BLOOM_ORDER[BloomLevel(max_bloom_level)]
+    return [level for level in levels if _BLOOM_ORDER[level] <= limit]
+
+
+def allocate_bloom(
+    count: int, max_bloom_level: Optional[BloomLevel] = None
+) -> dict[BloomLevel, int]:
+    """Split ``count`` questions across the open Bloom tiers.
+
+    A gated exam splits the questions evenly across the open tiers and gives
+    the remainder to the frontier tier, because that is the level the learner
+    must master to unlock the next one. A fully unlocked exam keeps the
+    lower-tier weighted split: the foundation still deserves more practice.
+
+    Tiers above ``max_bloom_level`` always receive zero: the exam cannot
+    generate a question the learner has not unlocked yet.
+    """
+    allocation = {level: 0 for level in BloomLevel}
+    levels = _levels_up_to(max_bloom_level)
     if count <= 0:
-        return {level: 0 for level in levels}
+        return allocation
+
+    if len(levels) < len(BloomLevel):
+        base, remainder = divmod(count, len(levels))
+        for level in levels:
+            allocation[level] = base
+        allocation[levels[-1]] += remainder
+        return allocation
 
     floors = [1] * len(levels) if count >= len(levels) else [0] * len(levels)
     remaining = count - sum(floors)
@@ -143,7 +167,9 @@ def allocate_bloom(count: int) -> dict[BloomLevel, int]:
             added[index] += 1
         floors = [base + extra for base, extra in zip(floors, added)]
 
-    return {level: floors[index] for index, level in enumerate(levels)}
+    for index, level in enumerate(levels):
+        allocation[level] = floors[index]
+    return allocation
 
 
 def assign_chunks(
@@ -173,13 +199,19 @@ def build_exam_blueprint(
     chunks: Sequence[RetrievedChunk],
     *,
     question_count: Optional[int] = None,
+    max_bloom_level: Optional[BloomLevel] = None,
 ) -> ExamBlueprint:
-    """Build the ordered easy -> hard blueprint for one exam."""
+    """Build the ordered easy -> hard blueprint for one exam.
+
+    ``max_bloom_level`` is the highest tier the learner has unlocked. It is
+    ``create`` for the first (placement) exam; later exams pass the learner's
+    frontier so locked tiers never appear in the plan.
+    """
     if not chunks:
         raise ValueError("cannot build an exam blueprint without chunks")
 
     count = exam_question_count(len(chunks), question_count)
-    allocation = allocate_bloom(count)
+    allocation = allocate_bloom(count, max_bloom_level)
 
     levels: list[BloomLevel] = []
     for level in BloomLevel:

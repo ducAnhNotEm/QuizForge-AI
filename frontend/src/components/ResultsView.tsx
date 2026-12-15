@@ -8,6 +8,7 @@ import {
   Brain,
   CheckCircle2,
   Loader2,
+  Lock,
   Play,
   Target,
   TrendingUp,
@@ -22,6 +23,7 @@ import {
   type LearnerProfile,
   type TopicMastery,
 } from "@/lib/types";
+import { BloomGatePanel } from "@/components/BloomGatePanel";
 
 interface ResultsViewProps {
   course: Course | null;
@@ -61,18 +63,29 @@ function MasteryBar({ value, level }: { value: number; level: LearnerLevel }) {
   );
 }
 
-function CognitiveRow({ item }: { item: CognitiveMastery }) {
+function CognitiveRow({
+  item,
+  locked = false,
+}: {
+  item: CognitiveMastery;
+  locked?: boolean;
+}) {
   const meta = BLOOM_META[item.bloom_level];
   return (
-    <div className="rounded-xl bg-surface-container-low p-3 space-y-1.5">
+    <div
+      className={`rounded-xl p-3 space-y-1.5 ${
+        locked ? "bg-surface-container-low/60" : "bg-surface-container-low"
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="flex items-center gap-2 font-bold text-on-surface">
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary-fixed text-[10px] font-bold text-primary">
             {meta.order}
           </span>
           {meta.label}
+          {locked && <Lock className="h-3.5 w-3.5 text-outline" />}
         </span>
-        <span className="text-on-surface-variant">
+        <span className={locked ? "text-outline" : "text-on-surface-variant"}>
           {item.attempts > 0
             ? `${percent(item.mastery)}% · ${item.correct}/${item.attempts} câu`
             : "Chưa kiểm tra"}
@@ -137,6 +150,10 @@ export function ResultsView({
       : latestResult?.cognitive ?? [];
   const reached = profile?.cognitive_level ?? latestResult?.cognitive_level ?? null;
   const assessed = Boolean(profile?.assessed || latestResult);
+  const gate = profile?.bloom_gate ?? latestResult?.bloom_gate ?? null;
+  const unlockedOrder = gate
+    ? BLOOM_META[gate.unlocked_level].order
+    : BLOOM_META.apply.order;
 
   return (
     <div className="space-y-5">
@@ -226,6 +243,10 @@ export function ResultsView({
               <p className="mt-1 text-lg font-bold text-secondary">
                 {reached ? BLOOM_META[reached].label : "Chưa đủ dữ liệu"}
               </p>
+              <p className="mt-0.5 text-[11px] text-on-surface-variant">
+                Đã mở tới{" "}
+                {gate ? BLOOM_META[gate.unlocked_level].label : "Vận dụng"}
+              </p>
             </div>
             <div className="rounded-2xl bg-surface-container-lowest p-4 shadow-sm">
               <p className="text-[11px] font-semibold uppercase tracking-wider text-outline">
@@ -267,7 +288,13 @@ export function ResultsView({
                   </p>
                 ) : (
                   cognitive.map((item) => (
-                    <CognitiveRow key={item.bloom_level} item={item} />
+                    <CognitiveRow
+                      key={item.bloom_level}
+                      item={item}
+                      locked={
+                        BLOOM_META[item.bloom_level].order > unlockedOrder
+                      }
+                    />
                   ))
                 )}
               </div>
@@ -289,6 +316,8 @@ export function ResultsView({
                   </p>
                 </section>
               )}
+
+              <BloomGatePanel gate={gate} compact />
 
               <section className="rounded-2xl border border-primary/20 bg-gradient-to-br from-primary-fixed/40 to-surface-container-lowest p-4 shadow-sm">
                 <div className="flex items-center gap-2">

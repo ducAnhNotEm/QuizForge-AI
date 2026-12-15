@@ -19,21 +19,21 @@ import {
 } from "lucide-react";
 import type { QuizForgeApiError } from "@/lib/api";
 import {
-  BLOOM_META,
   MAX_UPLOAD_MB,
-  type BloomLevel,
   type Course,
   type DocumentRecord,
   type ExamCoverage,
   type HealthData,
+  type LearnerProfile,
 } from "@/lib/types";
+import { BloomGatePanel } from "@/components/BloomGatePanel";
 
 interface WorkspaceViewProps {
   course: Course | null;
   health: HealthData | null;
   documents: DocumentRecord[];
   questionCount: number;
-  hasProfile: boolean;
+  profile: LearnerProfile | null;
   onOpenCreateCourse: () => void;
   onUploadFile: (file: File) => Promise<void>;
   uploading: boolean;
@@ -48,15 +48,6 @@ interface WorkspaceViewProps {
   onOpenResults: () => void;
 }
 
-const BLOOM_ORDER: BloomLevel[] = [
-  "remember",
-  "understand",
-  "apply",
-  "analyze",
-  "evaluate",
-  "create",
-];
-
 function estimateQuestionCount(documents: DocumentRecord[]): number {
   const chunks = documents.reduce((total, doc) => total + doc.chunk_count, 0);
   return Math.min(50, Math.max(10, chunks));
@@ -67,7 +58,7 @@ export function WorkspaceView({
   health,
   documents,
   questionCount,
-  hasProfile,
+  profile,
   onOpenCreateCourse,
   onUploadFile,
   uploading,
@@ -420,7 +411,7 @@ export function WorkspaceView({
                     Tạo đề kiểm tra
                   </h2>
                   <p className="text-[11px] text-on-surface-variant">
-                    Tự động, không cần chọn mức Bloom
+                    Tự động theo mức nhận thức đã mở
                   </p>
                 </div>
               </div>
@@ -430,33 +421,17 @@ export function WorkspaceView({
             </div>
 
             <p className="mt-4 text-sm leading-relaxed text-on-surface-variant">
-              Một đề duy nhất đi từ câu dễ đến câu khó, trải đều câu hỏi trên tài
-              liệu đã tải lên (tối đa 50 câu) thay vì chỉ vài câu trung bình.
+              {profile?.sessions
+                ? "Đề mới chỉ sinh câu trong các mức nhận thức bạn đã mở khóa, trải đều trên tài liệu đã tải lên (tối đa 50 câu)."
+                : "Bài khảo sát đầu tiên mở đủ 6 mức để xếp hạng ban đầu, trải đều câu hỏi trên tài liệu (tối đa 50 câu)."}
             </p>
 
-            <div className="mt-4 space-y-2">
-              {BLOOM_ORDER.map((level) => {
-                const meta = BLOOM_META[level];
-                return (
-                  <div
-                    key={level}
-                    className="flex items-center gap-2.5 rounded-xl bg-surface-container-low px-3 py-2"
-                  >
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary-fixed text-[11px] font-bold text-primary">
-                      {meta.order}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-on-surface">
-                        {meta.label}
-                      </p>
-                      <p className="truncate text-[11px] text-on-surface-variant">
-                        {meta.description}
-                      </p>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <BloomGatePanel
+              gate={profile?.bloom_gate ?? null}
+              placement={!profile || profile.sessions === 0}
+              compact
+              className="mt-4"
+            />
 
             <div className="mt-4 rounded-xl bg-secondary-container/30 p-3 text-xs text-on-secondary-container">
               <div className="flex items-center justify-between gap-2">
@@ -535,7 +510,7 @@ export function WorkspaceView({
               <div className="mt-2 flex items-center gap-2 text-[11px] text-on-surface-variant">
                 <Target className="h-3.5 w-3.5 text-primary" />
                 <span>
-                  {hasProfile
+                  {profile?.assessed
                     ? "Đã có dữ liệu nhận thức cho học phần này."
                     : "Làm đề đầu tiên để bắt đầu đánh giá nhận thức."}
                 </span>

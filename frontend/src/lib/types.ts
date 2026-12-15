@@ -177,6 +177,18 @@ export interface CognitiveMastery {
   level: LearnerLevel;
 }
 
+export interface BloomGate {
+  unlocked_level: BloomLevel;
+  next_level: BloomLevel | null;
+  threshold: number;
+  min_attempts: number;
+  current_attempts: number;
+  current_correct: number;
+  current_mastery: number;
+  newly_unlocked: BloomLevel[];
+  message: string;
+}
+
 export interface DiagnosticResult {
   session_id: string;
   course_id: string;
@@ -190,6 +202,7 @@ export interface DiagnosticResult {
   topics: TopicMastery[];
   cognitive: CognitiveMastery[];
   cognitive_level: BloomLevel | null;
+  bloom_gate: BloomGate;
   weakest_topic: TopicMastery | null;
   recommendation: Recommendation;
   completed_at: string;
@@ -218,6 +231,7 @@ export interface LearnerProfile {
   topics: TopicMastery[];
   cognitive: CognitiveMastery[];
   cognitive_level: BloomLevel | null;
+  bloom_gate: BloomGate;
   weakest_topic: TopicMastery | null;
   recommendation: Recommendation;
   updated_at?: string | null;
@@ -272,9 +286,16 @@ export interface ExamGenerationMeta {
   prompt_version?: string;
 }
 
+export interface BloomAccess {
+  placement: boolean;
+  max_bloom_level: BloomLevel;
+  gate: BloomGate;
+}
+
 export interface ExamCreated {
   session: DiagnosticSession;
   blueprint: ExamBlueprintItem[];
+  access: BloomAccess;
   coverage: ExamCoverage;
   generation: ExamGenerationMeta;
 }

@@ -111,6 +111,62 @@ def test_summary_counts_every_slot():
     assert described == {level.value for level in BloomLevel}
 
 
+@pytest.mark.parametrize(
+    ("max_level", "expected"),
+    [
+        (
+            BloomLevel.APPLY,
+            {"remember": 3, "understand": 3, "apply": 4},
+        ),
+        (
+            BloomLevel.ANALYZE,
+            {"remember": 2, "understand": 2, "apply": 2, "analyze": 4},
+        ),
+        (
+            BloomLevel.EVALUATE,
+            {
+                "remember": 2,
+                "understand": 2,
+                "apply": 2,
+                "analyze": 2,
+                "evaluate": 2,
+            },
+        ),
+        (
+            BloomLevel.CREATE,
+            {
+                "remember": 2,
+                "understand": 2,
+                "apply": 2,
+                "analyze": 2,
+                "evaluate": 1,
+                "create": 1,
+            },
+        ),
+    ],
+)
+def test_gated_allocation_focuses_the_frontier_tier(max_level, expected):
+    allocation = allocate_bloom(10, max_bloom_level=max_level)
+    assert sum(allocation.values()) == 10
+    assert {level.value: count for level, count in allocation.items() if count} == expected
+
+
+def test_gated_blueprint_never_plans_locked_tiers():
+    blueprint = build_exam_blueprint(
+        chunks(20), question_count=10, max_bloom_level=BloomLevel.APPLY
+    )
+
+    levels = [slot.bloom_level for slot in blueprint.slots]
+    assert len(levels) == 10
+    assert set(levels) == {
+        BloomLevel.REMEMBER,
+        BloomLevel.UNDERSTAND,
+        BloomLevel.APPLY,
+    }
+    positions = [list(BloomLevel).index(level) for level in levels]
+    assert positions == sorted(positions)
+
+
 def test_assign_chunks_rejects_empty_input():
     with pytest.raises(ValueError):
         assign_chunks([], 4)

@@ -41,6 +41,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Protocol, Sequence
 
 from backend.schemas import (
+    BloomGate,
     BloomLevel,
     CognitiveMastery,
     DiagnosticFeedback,
@@ -72,6 +73,13 @@ MAX_EXAM_QUESTIONS = 60
 # A tier needs more than one answer before it can describe the learner. A single
 # lucky "create" answer must not outrank a tier with real evidence.
 MIN_COGNITIVE_TIER_ATTEMPTS = 2
+# The three foundation tiers are always available. The next tier unlocks when the
+# learner answers at least this many questions at the current frontier tier with
+# this cumulative accuracy. Unlocks are permanent and evaluated low -> high, so a
+# learner can never skip a tier.
+BASE_UNLOCKED_BLOOM = BloomLevel.APPLY
+BLOOM_UNLOCK_THRESHOLD = 0.60
+BLOOM_UNLOCK_MIN_ATTEMPTS = 3
 MAX_RECOMMENDED_QUESTIONS = 5
 
 LINEAR_STRATEGY = "linear"
@@ -153,6 +161,7 @@ def _profile_payload(state: "_ProfileState") -> dict[str, Any]:
         "answered": state.answered,
         "correct": state.correct,
         "sessions": state.sessions,
+        "unlocked_bloom_level": state.unlocked_bloom_level.value,
         "topics": {
             topic_id: {
                 "name": topic.name,
@@ -214,6 +223,17 @@ def _profile_from_payload(payload: dict[str, Any]) -> "_ProfileState":
             correct=int(raw.get("correct") or 0),
             mastery=float(raw.get("mastery", 0.5)),
         )
+
+    unlocked = BASE_UNLOCKED_BLOOM
+    raw_unlocked = payload.get("unlocked_bloom_level")
+    if raw_unlocked:
+        try:
+            candidate = BloomLevel(str(raw_unlocked))
+        except ValueError:
+            candidate = BASE_UNLOCKED_BLOOM
+        if _BLOOM_ORDER[candidate] >= _BLOOM_ORDER[BASE_UNLOCKED_BLOOM]:
+            unlocked = candidate
+
     return _ProfileState(
         learner_id=str(payload.get("learner_id") or "local-learner"),
         course_id=str(payload.get("course_id") or ""),
@@ -221,6 +241,7 @@ def _profile_from_payload(payload: dict[str, Any]) -> "_ProfileState":
         answered=int(payload.get("answered") or 0),
         correct=int(payload.get("correct") or 0),
         sessions=int(payload.get("sessions") or 0),
+        unlocked_bloom_level=unlocked,
         topics=topics,
         bloom=bloom,
         updated_at=_parse_datetime(payload.get("updated_at")),
@@ -353,6 +374,7 @@ class _ProfileState:
     answered: int = 0
     correct: int = 0
     sessions: int = 0
+    unlocked_bloom_level: BloomLevel = BASE_UNLOCKED_BLOOM
     topics: dict[str, _TopicState] = field(default_factory=dict)
     bloom: dict[BloomLevel, _BloomState] = field(default_factory=dict)
     updated_at: Optional[datetime] = None
@@ -379,6 +401,20 @@ class _SessionState:
     completed_at: Optional[datetime] = None
     feedback: Optional[DiagnosticFeedback] = None
     result: Optional[DiagnosticResult] = None
+
+
+@dataclass(frozen=True)
+class ExamAccess:
+    """Which Bloom tiers a new exam may generate for this learner.
+
+    ``placement`` is true until the first exam is completed. A placement exam
+    still covers all six tiers because it doubles as the initial ability probe;
+    every later exam is limited to ``max_bloom_level``.
+    """
+
+    placement: bool
+    max_bloom_level: BloomLevel
+    gate: BloomGate
 
 
 # --------------------------------------------------------------------------- #
@@ -640,6 +676,7 @@ class LearningService:
                 sessions=0,
                 answered=0,
                 topics=topics,
+                bloom_gate=_bloom_gate(state),
                 weakest_topic=None,
                 recommendation=_start_recommendation(),
                 updated_at=None,
@@ -668,10 +705,30 @@ class LearningService:
             topics=topics,
             cognitive=cognitive,
             cognitive_level=_cognitive_level(cognitive),
+            bloom_gate=_bloom_gate(state),
             weakest_topic=weakest,
             recommendation=_recommend(topics, pool, ability=ability),
             updated_at=state.updated_at if state is not None else None,
         )
+
+    def bloom_gate(self, *, course_id: str, learner_id: str) -> BloomGate:
+        """Return the cumulative unlock state without touching session state."""
+        with self._lock:
+            return _bloom_gate(self._lookup_profile(course_id, learner_id))
+
+    def exam_access(self, *, course_id: str, learner_id: str) -> ExamAccess:
+        """Decide whether a new exam is the placement probe or gated."""
+        with self._lock:
+            state = self._lookup_profile(course_id, learner_id)
+            gate = _bloom_gate(state)
+            placement = state is None or state.sessions == 0
+            return ExamAccess(
+                placement=placement,
+                max_bloom_level=(
+                    BloomLevel.CREATE if placement else gate.unlocked_level
+                ),
+                gate=gate,
+            )
 
     # ------------------------------------------------------------ selection
 
@@ -924,6 +981,7 @@ class LearningService:
                     level=_level_for_mastery(mastery, attempts),
                 )
             )
+        gate = _bloom_gate(profile)
         result = DiagnosticResult(
             session_id=session.session_id,
             course_id=session.course_id,
@@ -936,6 +994,7 @@ class LearningService:
             topics=topics,
             cognitive=cognitive,
             cognitive_level=_cognitive_level(cognitive),
+            bloom_gate=gate,
             weakest_topic=topics[0] if topics else None,
             recommendation=_recommend(topics, session.pool, ability=profile.ability),
             completed_at=completed_at,
@@ -944,6 +1003,7 @@ class LearningService:
         session.completed_at = completed_at
         session.current = None
         session.result = result
+        profile.unlocked_bloom_level = gate.unlocked_level
         profile.sessions += 1
         profile.updated_at = completed_at
 
@@ -1050,6 +1110,76 @@ def _cognitive_level(
     if not mastered:
         return None
     return max(mastered, key=lambda item: _BLOOM_ORDER[item.bloom_level]).bloom_level
+
+
+def _bloom_gate(state: Optional[_ProfileState]) -> BloomGate:
+    """Return the current unlock frontier and progress toward the next tier.
+
+    The frontier only moves up, evaluated from the lowest tier to the highest:
+    the learner must first prove the current tier before the next one is
+    considered. This prevents a strong placement result in ``analyze`` from
+    opening ``evaluate`` while ``apply`` is still weak.
+    """
+    levels = list(BloomLevel)
+    stored = (
+        state.unlocked_bloom_level if state is not None else BASE_UNLOCKED_BLOOM
+    )
+    unlocked_index = max(
+        _BLOOM_ORDER[BASE_UNLOCKED_BLOOM], _BLOOM_ORDER[stored]
+    )
+    unlocked = levels[unlocked_index]
+    newly_unlocked: list[BloomLevel] = []
+
+    while unlocked_index + 1 < len(levels):
+        current_stat = state.bloom.get(unlocked) if state is not None else None
+        if (
+            current_stat is None
+            or current_stat.attempts < BLOOM_UNLOCK_MIN_ATTEMPTS
+        ):
+            break
+        if current_stat.correct / current_stat.attempts < BLOOM_UNLOCK_THRESHOLD:
+            break
+        unlocked_index += 1
+        unlocked = levels[unlocked_index]
+        newly_unlocked.append(unlocked)
+
+    unlocked = levels[unlocked_index]
+    next_level = (
+        levels[unlocked_index + 1] if unlocked_index + 1 < len(levels) else None
+    )
+    stat = state.bloom.get(unlocked) if state is not None else None
+    attempts = stat.attempts if stat is not None else 0
+    correct = stat.correct if stat is not None else 0
+    mastery = round(correct / attempts, 4) if attempts else 0.0
+
+    if newly_unlocked:
+        names = ", ".join(
+            _BLOOM_TOPIC_NAMES[level] for level in newly_unlocked
+        )
+        message = (
+            f"Đã mở khóa {names}. Đề tiếp theo sẽ có câu ở mức này."
+        )
+    elif next_level is None:
+        message = "Bạn đã mở khóa toàn bộ 6 mức nhận thức."
+    else:
+        message = (
+            f"Mức {_BLOOM_TOPIC_NAMES[next_level]} đang khóa. "
+            f"Làm tối thiểu {BLOOM_UNLOCK_MIN_ATTEMPTS} câu ở mức "
+            f"{_BLOOM_TOPIC_NAMES[unlocked]} và đạt ≥"
+            f"{round(BLOOM_UNLOCK_THRESHOLD * 100)}% để mở khóa."
+        )
+
+    return BloomGate(
+        unlocked_level=unlocked,
+        next_level=next_level,
+        threshold=BLOOM_UNLOCK_THRESHOLD,
+        min_attempts=BLOOM_UNLOCK_MIN_ATTEMPTS,
+        current_attempts=attempts,
+        current_correct=correct,
+        current_mastery=mastery,
+        newly_unlocked=newly_unlocked,
+        message=message,
+    )
 
 
 def _start_recommendation() -> Recommendation:
