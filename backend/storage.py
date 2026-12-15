@@ -578,6 +578,31 @@ class SqliteQuestionBank:
         ]
         return [question.question for question in questions]
 
+    def delete_document(self, course_id: str, doc_id: str) -> int:
+        """Remove every question in ``course_id`` that cites ``doc_id``.
+
+        Questions are grounded in document chunks, so one that references a
+        deleted document would later reuse evidence that no longer exists.
+        Drafts and accepted questions are both removed; other courses and
+        questions citing a different document stay untouched.
+        """
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id, payload FROM questions WHERE course_id = ?",
+                (course_id,),
+            ).fetchall()
+            doomed = [
+                row["id"]
+                for row in rows
+                if any(
+                    ref.doc_id == doc_id
+                    for ref in _question_from_payload(row["payload"]).source_refs
+                )
+            ]
+            for question_id in doomed:
+                conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
+        return len(doomed)
+
     def __len__(self) -> int:
         row = self._db.query_one("SELECT COUNT(*) AS total FROM questions")
         return int(row["total"]) if row is not None else 0

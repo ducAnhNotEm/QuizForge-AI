@@ -262,6 +262,28 @@ class InMemoryQuestionBank:
                 if question.course_id == course_id
             ]
 
+    def delete_document(self, course_id: str, doc_id: str) -> int:
+        """Remove every question in ``course_id`` that cites ``doc_id``.
+
+        Questions are grounded in document chunks, so one that references a
+        deleted document would later reuse evidence that no longer exists.
+        Drafts and accepted questions are both removed; other courses and
+        questions citing a different document stay untouched.
+        """
+        with self._lock:
+            doomed = [
+                question.id
+                for question in self._by_id.values()
+                if question.course_id == course_id
+                and any(ref.doc_id == doc_id for ref in question.source_refs)
+            ]
+            for question_id in doomed:
+                stored = self._by_id.pop(question_id)
+                self._stem_index.pop(
+                    (stored.course_id, canon_text(stored.question)), None
+                )
+        return len(doomed)
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._by_id)

@@ -549,8 +549,15 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
 
         services.courses.delete_document(course_id, doc_id)
         services.concepts.remove_document(course_id, doc_id)
+        # Grounded questions cite the deleted document; keeping them would let
+        # a later exam reuse evidence that no longer exists.
+        questions_deleted = services.questions.delete_document(course_id, doc_id)
         return _ok(
-            {**_document_data(record), "vectors_deleted": vectors_deleted},
+            {
+                **_document_data(record),
+                "vectors_deleted": vectors_deleted,
+                "questions_deleted": questions_deleted,
+            },
             "Đã xóa tài liệu",
         )
 

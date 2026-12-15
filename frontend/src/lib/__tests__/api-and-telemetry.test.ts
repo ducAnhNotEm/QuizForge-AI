@@ -263,7 +263,7 @@ test("computeMasteryOverview aggregates Bloom tiers and weakest topics accuratel
   assert.equal(c1.weakestTopic?.status, "needs_review");
 });
 
-test("deleteDocument calls the DELETE endpoint and exposes vector cleanup state", async () => {
+test("deleteDocument calls the DELETE endpoint and exposes vector and question cleanup state", async () => {
   const calls: Array<{ url: string; method: string }> = [];
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     calls.push({ url: String(input), method: init?.method ?? "GET" });
@@ -279,6 +279,7 @@ test("deleteDocument calls the DELETE endpoint and exposes vector cleanup state"
           chunk_count: 9,
           created_at: "2026-12-11T10:00:00Z",
           vectors_deleted: true,
+          questions_deleted: 3,
         },
         message: "Đã xóa tài liệu",
       }),
@@ -290,6 +291,7 @@ test("deleteDocument calls the DELETE endpoint and exposes vector cleanup state"
   const result = await client.deleteDocument("course_1", "doc_1");
 
   assert.equal(result.vectors_deleted, true);
+  assert.equal(result.questions_deleted, 3);
   assert.deepEqual(calls, [
     { url: "/api/courses/course_1/documents/doc_1", method: "DELETE" },
   ]);

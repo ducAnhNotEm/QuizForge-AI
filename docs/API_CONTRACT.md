@@ -197,7 +197,7 @@ uvicorn backend.app:app --reload --port 8000
 | `POST` | `/api/courses` | `{"name": str, "description": str}` | Trả 201 kèm `id` |
 | `POST` | `/api/courses/{course_id}/documents` | multipart `file` | Parse → chunk → embed → upsert; chặn trùng SHA-256 trong cùng môn (409) |
 | `GET` | `/api/courses/{course_id}/documents` | — | Danh sách tài liệu đã lập chỉ mục |
-| `DELETE` | `/api/courses/{course_id}/documents/{doc_id}` | — | Xóa vector trong Chroma + bản ghi catalog + nguồn concept; trả `vectors_deleted` |
+| `DELETE` | `/api/courses/{course_id}/documents/{doc_id}` | — | Xóa vector trong Chroma + bản ghi catalog + nguồn concept + câu hỏi trích dẫn tài liệu; trả `vectors_deleted`, `questions_deleted` |
 | `GET` | `/api/courses/{course_id}/search` | `?q=...&top_k=5&keyword_weight=0.25&neighbor_window=0` | Trả `matches` (citation) và `chunks` (đầy đủ); `keyword_weight` trộn điểm vector với trùng khớp từ khóa (bỏ trống = mặc định server, `0` = tắt) |
 | `GET` | `/api/courses/{course_id}/concepts` | — | Khái niệm đã trích xuất, sắp theo `importance` giảm dần |
 | `POST` | `/api/courses/{course_id}/concepts/extract` | — | Trích xuất lại từ toàn bộ chunk; cần vector store có `get_chunks`, nếu không trả 503 |
@@ -285,11 +285,13 @@ DELETE /api/courses/{course_id}/documents/{doc_id}
 ```
 
 - Xóa toàn bộ chunk của tài liệu trong ChromaDB trước, sau đó xóa bản ghi
-  catalog và dọn concept liên quan, nên tài liệu đã xóa không thể xuất hiện lại
-  trong kết quả tìm kiếm/trích dẫn.
-- Trả `200` với `{...DocumentRecord, "vectors_deleted": bool}`. Nếu vector store
-  chưa cấu hình được, backend vẫn xóa metadata và trả `vectors_deleted: false`
-  kèm cảnh báo trong log.
+  catalog, dọn concept liên quan và xóa mọi câu hỏi (draft/accepted) có
+  `source_refs[].doc_id` trỏ tới tài liệu, nên tài liệu đã xóa không thể xuất
+  hiện lại trong kết quả tìm kiếm/trích dẫn hay bị tái sử dụng khi sinh đề.
+- Trả `200` với
+  `{...DocumentRecord, "vectors_deleted": bool, "questions_deleted": int}`.
+  Nếu vector store chưa cấu hình được, backend vẫn xóa metadata và trả
+  `vectors_deleted: false` kèm cảnh báo trong log.
 - `404 DOCUMENT_NOT_FOUND` khi `doc_id` không thuộc môn; `404 COURSE_NOT_FOUND`
   khi môn không tồn tại.
 - Sau khi xóa, upload lại đúng file đó được chấp nhận (SHA-256 đã được giải
