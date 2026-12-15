@@ -892,9 +892,20 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 {"course_id": course_id},
             )
 
-        blueprint = build_exam_blueprint(
-            chunks, question_count=payload.question_count
+        access = services.learning.exam_access(
+            course_id=course_id, learner_id=payload.learner_id
         )
+        blueprint = build_exam_blueprint(
+            chunks,
+            question_count=payload.question_count,
+            max_bloom_level=access.max_bloom_level,
+        )
+        bloom_order = {level: index for index, level in enumerate(BloomLevel)}
+        allowed_levels = [
+            level
+            for level in BloomLevel
+            if bloom_order[level] <= bloom_order[access.max_bloom_level]
+        ]
 
         existing = services.questions.list(course_id)
         existing_ids = {question.id for question in existing}
@@ -1046,6 +1057,8 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             The bank already holds grounded questions from earlier exams. Reusing
             one for a chunk/tier the new exam missed is cheaper and more reliable
             than another LLM call, and it keeps every exam covering the material.
+            Only unlocked tiers are eligible: a bank question from a locked tier
+            must never slip into a gated exam.
             """
             covered = _covered_chunks()
             covered_tiers = _covered_tiers()
@@ -1057,7 +1070,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 if question.status == QuestionStatus.ACCEPTED
             ]
 
-            for level in BloomLevel:
+            for level in allowed_levels:
                 if level in covered_tiers:
                     continue
                 for question in pool:
@@ -1077,6 +1090,8 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 for question in pool:
                     if question.id in used_ids:
                         continue
+                    if question.bloom_level not in allowed_levels:
+                        continue
                     if any(
                         ref.chunk_id == chunk_id for ref in question.source_refs
                     ):
@@ -1094,8 +1109,9 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             candidates = []
 
             # First one slot per untested Bloom tier, so "create" is not lost
-            # just because its question failed the gate.
-            for level in BloomLevel:
+            # just because its question failed the gate. Locked tiers never get
+            # a slot: the blueprint already contains no locked-tier slots.
+            for level in allowed_levels:
                 if level in covered_tiers:
                     continue
                 for slot in blueprint.slots:
@@ -1251,6 +1267,27 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             async with LLMClient.from_env() as llm_client:
                 await _run_batches(llm_client)
 
+        # A plan can have more slots than chunks, and a locked tier can block the
+        # only bank question for a chunk. Coverage repair can therefore leave the
+        # exam one or two questions short of the blueprint. Fill the count from
+        # the bank without exceeding the plan; coverage wins over exact sizing,
+        # so this only adds questions, never removes covered ones.
+        target_count = len(blueprint.slots)
+        current_count = len(stored) + len(reused) + len(fallback)
+        if current_count < target_count:
+            used_ids = {question.id for question in (*accepted, *reused)}
+            allowed = set(allowed_levels)
+            for question in existing:
+                if current_count >= target_count:
+                    break
+                if question.status != QuestionStatus.ACCEPTED:
+                    continue
+                if question.id in used_ids or question.bloom_level not in allowed:
+                    continue
+                reused.append(question)
+                used_ids.add(question.id)
+                current_count += 1
+
         if len(stored) + len(reused) + len(fallback) < MIN_EXAM_QUESTIONS:
             raise ApiError(
                 502,
@@ -1273,7 +1310,6 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
 
         # Top-up batches can recover a lower tier after a higher one, so sort the
         # final set: the linear session must stay easy -> hard end to end.
-        bloom_order = {level: index for index, level in enumerate(BloomLevel)}
         difficulty_order = {
             DifficultyLevel.EASY: 0,
             DifficultyLevel.MEDIUM: 1,
@@ -1305,6 +1341,11 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             {
                 "session": session.model_dump(mode="json"),
                 "blueprint": blueprint.summary(),
+                "access": {
+                    "placement": access.placement,
+                    "max_bloom_level": access.max_bloom_level.value,
+                    "gate": access.gate.model_dump(mode="json"),
+                },
                 "coverage": {
                     "documents": len(documents),
                     "chunks_total": (
@@ -1327,7 +1368,14 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 },
                 "generation": generation_meta,
             },
-            f"Đã tạo đề kiểm tra {len(exam_questions)} câu, từ dễ đến khó",
+            (
+                f"Đã tạo đề khảo sát {len(exam_questions)} câu, đủ 6 mức nhận thức"
+                if access.placement
+                else (
+                    f"Đã tạo đề {len(exam_questions)} câu trong "
+                    f"{len(allowed_levels)} mức đã mở khóa"
+                )
+            ),
             status_code=201,
         )
 

@@ -908,6 +908,33 @@ class CognitiveMastery(BaseModel):
     level: LearnerLevel
 
 
+class BloomGate(BaseModel):
+    """How far the learner has unlocked the Bloom ladder.
+
+    The three foundation tiers (remember/understand/apply) are always open.
+    The next tier opens when the learner answers at least ``min_attempts``
+    questions at the current unlocked tier with ``threshold`` cumulative
+    accuracy or better. Unlocks are permanent: a later weak exam does not
+    close a tier again.
+    """
+
+    unlocked_level: BloomLevel = BloomLevel.APPLY
+    next_level: Optional[BloomLevel] = None
+    threshold: float = Field(default=0.6, ge=0, le=1)
+    min_attempts: int = Field(default=3, ge=1)
+    current_attempts: int = Field(default=0, ge=0)
+    current_correct: int = Field(default=0, ge=0)
+    current_mastery: float = Field(default=0.0, ge=0, le=1)
+    newly_unlocked: list[BloomLevel] = Field(default_factory=list)
+    message: str = ""
+
+    @model_validator(mode="after")
+    def validate_current_answers(self):
+        if self.current_correct > self.current_attempts:
+            raise ValueError("current_correct cannot exceed current_attempts")
+        return self
+
+
 class DiagnosticResult(BaseModel):
     session_id: str
     course_id: str
@@ -924,6 +951,7 @@ class DiagnosticResult(BaseModel):
         default=None,
         description="Highest Bloom tier performed at a proficient level in this exam",
     )
+    bloom_gate: BloomGate = Field(default_factory=BloomGate)
     weakest_topic: Optional[TopicMastery] = None
     recommendation: Recommendation
     completed_at: datetime
@@ -952,6 +980,7 @@ class LearnerProfile(BaseModel):
     topics: list[TopicMastery] = Field(default_factory=list)
     cognitive: list[CognitiveMastery] = Field(default_factory=list)
     cognitive_level: Optional[BloomLevel] = None
+    bloom_gate: BloomGate = Field(default_factory=BloomGate)
     weakest_topic: Optional[TopicMastery] = None
     recommendation: Recommendation
     updated_at: Optional[datetime] = None

@@ -8,13 +8,14 @@ from backend.catalog import (
     DuplicateDocumentError,
 )
 from backend.concepts import ConceptConflictError
-from backend.learning import LearningService
+from backend.learning import LINEAR_STRATEGY, LearningService
 from backend.question_bank import (
     DuplicateQuestionError,
     QuestionNotEditableError,
     QuestionNotFoundError,
 )
 from backend.schemas import (
+    BloomLevel,
     DocumentChunk,
     QuestionStatus,
     TargetMCQuestion,
@@ -260,4 +261,46 @@ def test_learner_profile_survives_service_restart(tmp_path):
     assert profile.topics[0].attempts == 1
     assert profile.topics[0].correct == 1
     assert profile.updated_at is not None
+    db.close()
+
+
+def test_learner_profile_persists_the_unlocked_bloom_level(tmp_path):
+    path = tmp_path / "quizforge.db"
+    course_id = "course_1"
+    questions = [
+        make_question(f"q_{index}", course_id).model_copy(
+            update={"bloom_level": BloomLevel.APPLY}
+        )
+        for index in range(4)
+    ]
+
+    db = SqliteDatabase(path)
+    service = LearningService(profile_store=SqliteProfileStore(db))
+    session = service.start_diagnostic(
+        course_id=course_id,
+        learner_id="sv-01",
+        questions=questions,
+        question_count=4,
+        strategy=LINEAR_STRATEGY,
+        question_ids=[question.id for question in questions],
+    )
+    while session.status == "in_progress":
+        session = service.answer(
+            session_id=session.session_id,
+            question_id=session.question.id,
+            selected_option_id=session.question.options[0].id,
+        )
+
+    assert session.result is not None
+    assert session.result.bloom_gate.unlocked_level == BloomLevel.ANALYZE
+    db.close()
+
+    db = SqliteDatabase(path)
+    restarted = LearningService(profile_store=SqliteProfileStore(db))
+    profile = restarted.profile(
+        course_id=course_id, learner_id="sv-01", questions=questions
+    )
+
+    assert profile.bloom_gate.unlocked_level == BloomLevel.ANALYZE
+    assert profile.bloom_gate.next_level == BloomLevel.EVALUATE
     db.close()

@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { api, QuizForgeApiError } from "@/lib/api";
 import { getOrCreateLearnerId } from "@/lib/telemetry";
 import {
+  type BloomAccess,
   type Course,
   type DiagnosticResult,
   type DiagnosticSession,
@@ -48,6 +49,7 @@ export default function HomePage() {
   const [examError, setExamError] = useState<QuizForgeApiError | null>(null);
   const [examCoverage, setExamCoverage] = useState<ExamCoverage | null>(null);
   const [examBlueprint, setExamBlueprint] = useState<ExamBlueprintItem[]>([]);
+  const [examAccess, setExamAccess] = useState<BloomAccess | null>(null);
   const [examResult, setExamResult] = useState<DiagnosticResult | null>(null);
 
   const refreshCourseData = useCallback(async (courseId: string) => {
@@ -115,6 +117,7 @@ export default function HomePage() {
       setExamError(null);
       setExamCoverage(null);
       setExamBlueprint([]);
+      setExamAccess(null);
       return;
     }
     setExamSession(null);
@@ -122,6 +125,7 @@ export default function HomePage() {
     setExamError(null);
     setExamCoverage(null);
     setExamBlueprint([]);
+    setExamAccess(null);
     setUploadError(null);
     setUploadSuccess(null);
     void refreshCourseData(selectedCourseId);
@@ -211,6 +215,7 @@ export default function HomePage() {
     setExamResult(null);
     setExamCoverage(null);
     setExamBlueprint([]);
+    setExamAccess(null);
     try {
       const created = await api.createExam(selectedCourseId, {
         learner_id: learnerId,
@@ -218,6 +223,7 @@ export default function HomePage() {
       setExamSession(created.session);
       setExamCoverage(created.coverage);
       setExamBlueprint(created.blueprint);
+      setExamAccess(created.access);
       setActiveTab("exam");
       const [qs, h] = await Promise.all([
         api.listQuestions(selectedCourseId),
@@ -296,7 +302,7 @@ export default function HomePage() {
             health={health}
             documents={documents}
             questionCount={questions.length}
-            hasProfile={Boolean(profile?.assessed)}
+            profile={profile}
             onOpenCreateCourse={() => setCreateModalOpen(true)}
             onUploadFile={handleUploadFile}
             uploading={uploading}
@@ -319,6 +325,7 @@ export default function HomePage() {
             session={examSession}
             coverage={examCoverage}
             blueprint={examBlueprint}
+            access={examAccess}
             starting={examStarting}
             submitting={examSubmitting}
             profileLoading={profileLoading}

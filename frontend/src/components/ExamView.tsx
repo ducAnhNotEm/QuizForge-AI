@@ -12,6 +12,7 @@ import {
   Layers,
   Lightbulb,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   Target,
@@ -22,6 +23,7 @@ import {
   BLOOM_META,
   DIFFICULTY_META,
   LEARNER_LEVEL_META,
+  type BloomAccess,
   type BloomLevel,
   type CognitiveMastery,
   type Course,
@@ -34,6 +36,7 @@ import {
   type OptionId,
   type TopicMastery,
 } from "@/lib/types";
+import { BloomGatePanel } from "@/components/BloomGatePanel";
 
 interface ExamViewProps {
   course: Course | null;
@@ -41,6 +44,7 @@ interface ExamViewProps {
   session: DiagnosticSession | null;
   coverage: ExamCoverage | null;
   blueprint: ExamBlueprintItem[];
+  access: BloomAccess | null;
   starting: boolean;
   submitting: boolean;
   profileLoading: boolean;
@@ -108,18 +112,29 @@ function TopicRow({ topic }: { topic: TopicMastery }) {
   );
 }
 
-function CognitiveRow({ item }: { item: CognitiveMastery }) {
+function CognitiveRow({
+  item,
+  locked = false,
+}: {
+  item: CognitiveMastery;
+  locked?: boolean;
+}) {
   const meta = BLOOM_META[item.bloom_level];
   return (
-    <div className="space-y-1.5 rounded-xl bg-surface-container-low p-3">
+    <div
+      className={`space-y-1.5 rounded-xl p-3 ${
+        locked ? "bg-surface-container-low/60" : "bg-surface-container-low"
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="flex items-center gap-2 font-bold text-on-surface">
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary-fixed text-[10px] font-bold text-primary">
             {meta.order}
           </span>
           {item.name}
+          {locked && <Lock className="h-3.5 w-3.5 text-outline" />}
         </span>
-        <span className="text-on-surface-variant">
+        <span className={locked ? "text-outline" : "text-on-surface-variant"}>
           {item.attempts > 0
             ? `${percent(item.mastery)}% · ${item.correct}/${item.attempts} câu`
             : "Chưa kiểm tra"}
@@ -136,44 +151,63 @@ function CognitiveRow({ item }: { item: CognitiveMastery }) {
 function CognitiveLadder({
   current,
   blueprint,
+  unlockedLevel,
+  placement,
 }: {
   current: BloomLevel | null;
   blueprint: ExamBlueprintItem[];
+  unlockedLevel: BloomLevel | null;
+  placement: boolean;
 }) {
   const counts = new Map<BloomLevel, number>();
   for (const item of blueprint) {
     counts.set(item.bloom_level, (counts.get(item.bloom_level) || 0) + item.count);
   }
   const currentOrder = current ? BLOOM_META[current].order : null;
+  const unlockedOrder = placement
+    ? BLOOM_ORDER.length
+    : unlockedLevel
+      ? BLOOM_META[unlockedLevel].order
+      : BLOOM_META.apply.order;
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
       {BLOOM_ORDER.map((level) => {
         const meta = BLOOM_META[level];
-        const isCurrent = current === level;
-        const isPassed = currentOrder !== null && meta.order < currentOrder;
+        const isLocked = meta.order > unlockedOrder;
+        const isCurrent = !isLocked && current === level;
+        const isPassed =
+          !isLocked && currentOrder !== null && meta.order < currentOrder;
         return (
           <div
             key={level}
             className={`rounded-xl border px-2.5 py-2 text-[11px] font-semibold transition-colors ${
-              isCurrent
-                ? "border-primary bg-primary-fixed/60 text-primary"
-                : isPassed
-                  ? "border-secondary/30 bg-secondary-container/20 text-on-secondary-container"
-                  : "border-outline-variant/30 bg-surface-container-low text-on-surface-variant"
+              isLocked
+                ? "border-dashed border-outline-variant/40 bg-surface-container-low/50 text-outline"
+                : isCurrent
+                  ? "border-primary bg-primary-fixed/60 text-primary"
+                  : isPassed
+                    ? "border-secondary/30 bg-secondary-container/20 text-on-secondary-container"
+                    : "border-outline-variant/30 bg-surface-container-low text-on-surface-variant"
             }`}
           >
             <div className="flex items-center justify-between gap-1">
               <span>
                 {meta.order}. {meta.label}
               </span>
-              {isCurrent ? (
+              {isLocked ? (
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+              ) : isCurrent ? (
                 <Target className="h-3.5 w-3.5 shrink-0" />
               ) : isPassed ? (
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               ) : null}
             </div>
             <p className="mt-0.5 text-[10px] font-medium text-outline">
-              {counts.get(level) ? `${counts.get(level)} câu` : "—"}
+              {isLocked
+                ? "Đã khóa"
+                : counts.get(level)
+                  ? `${counts.get(level)} câu`
+                  : "—"}
             </p>
           </div>
         );
@@ -188,6 +222,7 @@ export function ExamView({
   session,
   coverage,
   blueprint,
+  access,
   starting,
   submitting,
   profileLoading,
@@ -201,6 +236,14 @@ export function ExamView({
   const [dismissedFeedback, setDismissedFeedback] = useState<string | null>(null);
 
   const sessionId = session?.session_id ?? null;
+  const gate = access?.gate ?? profile?.bloom_gate ?? null;
+  const placement =
+    access?.placement ?? (!profile || profile.sessions === 0);
+  const unlockedOrder = placement
+    ? BLOOM_ORDER.length
+    : gate
+      ? BLOOM_META[gate.unlocked_level].order
+      : BLOOM_META.apply.order;
 
   useEffect(() => {
     setSelected(null);
@@ -263,7 +306,10 @@ export function ExamView({
           </span>
         </div>
         <p className="mt-0.5 text-sm text-on-surface-variant">
-          {course.name} · đề trải đều trên tài liệu, chia đủ 6 mức nhận thức.
+          {course.name} ·{" "}
+          {placement
+            ? "đề khảo sát đầu vào mở đủ 6 mức nhận thức."
+            : `đề chỉ sinh câu trong ${unlockedOrder}/6 mức đã mở khóa.`}
         </p>
       </div>
       {profile?.assessed && !started && (
@@ -375,6 +421,10 @@ export function ExamView({
     const meta = LEARNER_LEVEL_META[result.level];
     const cognitive = result.cognitive ?? [];
     const reached = result.cognitive_level;
+    const resultGate = result.bloom_gate ?? gate;
+    const resultUnlockedOrder = resultGate
+      ? BLOOM_META[resultGate.unlocked_level].order
+      : BLOOM_ORDER.length;
     return (
       <div className="mx-auto max-w-5xl space-y-5">
         {header}
@@ -448,7 +498,14 @@ export function ExamView({
                   </p>
                 ) : (
                   cognitive.map((item) => (
-                    <CognitiveRow key={item.bloom_level} item={item} />
+                    <CognitiveRow
+                      key={item.bloom_level}
+                      item={item}
+                      locked={
+                        BLOOM_META[item.bloom_level].order >
+                        resultUnlockedOrder
+                      }
+                    />
                   ))
                 )}
               </div>
@@ -489,6 +546,8 @@ export function ExamView({
                 <span>Xem kết quả học tập</span>
               </button>
             </section>
+
+            <BloomGatePanel gate={resultGate} compact />
 
             {result.weakest_topic && (
               <section className="rounded-2xl bg-surface-container-lowest p-4 shadow-sm">
@@ -584,6 +643,8 @@ export function ExamView({
           <CognitiveLadder
             current={question.bloom_level}
             blueprint={blueprint}
+            unlockedLevel={gate?.unlocked_level ?? null}
+            placement={placement}
           />
 
           <p className="text-base font-bold leading-relaxed text-on-surface sm:text-lg">
@@ -690,7 +751,14 @@ export function ExamView({
                     <h3 className="text-sm font-bold">Theo mức nhận thức</h3>
                   </div>
                   {profile.cognitive.map((item) => (
-                    <CognitiveRow key={item.bloom_level} item={item} />
+                    <CognitiveRow
+                      key={item.bloom_level}
+                      item={item}
+                      locked={
+                        !placement &&
+                        BLOOM_META[item.bloom_level].order > unlockedOrder
+                      }
+                    />
                   ))}
                 </div>
               )}
@@ -705,27 +773,29 @@ export function ExamView({
                 <li className="flex items-start gap-2 rounded-xl bg-surface-container-low p-3">
                   <Layers className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
                   <span>
-                    Đề chia đủ 6 mức: Nhận biết, Thông hiểu, Vận dụng, Phân
-                    tích, Đánh giá, Sáng tạo.
+                    Bài đầu tiên khảo sát đủ 6 mức để xếp hạng ban đầu; từ đề
+                    thứ hai chỉ sinh câu trong các mức đã mở.
                   </span>
                 </li>
                 <li className="flex items-start gap-2 rounded-xl bg-surface-container-low p-3">
                   <Target className="mt-0.5 h-4 w-4 shrink-0 text-secondary" />
                   <span>
-                    Số câu co giãn theo lượng tài liệu, không còn giới hạn 6–8
-                    câu.
+                    Số câu co giãn theo lượng tài liệu (10–50 câu), không còn
+                    giới hạn 6–8 câu.
                   </span>
                 </li>
                 <li className="flex items-start gap-2 rounded-xl bg-surface-container-low p-3">
                   <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-tertiary" />
                   <span>
-                    Cuối đề có đánh giá theo từng mức nhận thức và gợi ý bước
-                    tiếp theo.
+                    Mức tiếp theo mở khi bạn đạt ≥60% ở mức hiện tại với tối
+                    thiểu 3 câu trả lời; mức đã mở không bị khóa lại.
                   </span>
                 </li>
               </ul>
             </div>
           )}
+
+          <BloomGatePanel gate={gate} placement={placement} />
 
           <button
             type="button"
@@ -741,9 +811,9 @@ export function ExamView({
             <span>
               {starting
                 ? "Đang lấy mẫu tài liệu & sinh đề..."
-                : profile?.assessed
-                  ? "Tạo đề kiểm tra mới"
-                  : "Bắt đầu bài kiểm tra"}
+                : placement
+                  ? "Bắt đầu bài khảo sát"
+                  : "Tạo đề kiểm tra mới"}
             </span>
           </button>
 
@@ -773,6 +843,10 @@ export function ExamView({
               <li className="flex gap-2">
                 <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-secondary" />
                 Kết quả tách riêng 6 mức nhận thức.
+              </li>
+              <li className="flex gap-2">
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-secondary" />
+                Không sinh câu vượt mức nhận thức đã mở khóa.
               </li>
             </ul>
           </section>

@@ -535,6 +535,136 @@ def test_linear_exam_preserves_the_order_passed_by_the_route():
     assert served == ["remember", "understand", "apply", "create"]
 
 
+def _run_linear(service, *, course_id, learner_id, questions, correct_count):
+    session = service.start_diagnostic(
+        course_id=course_id,
+        learner_id=learner_id,
+        questions=questions,
+        question_count=len(questions),
+        strategy=LINEAR_STRATEGY,
+        question_ids=[question.id for question in questions],
+    )
+    answered = 0
+    while session.status == "in_progress":
+        session = service.answer(
+            session_id=session.session_id,
+            question_id=session.question.id,
+            selected_option_id="A" if answered < correct_count else "B",
+        )
+        answered += 1
+    return session
+
+
+def test_bloom_gate_unlocks_next_tier_after_three_correct_apply_answers():
+    questions = [
+        build_question("course", index, difficulty="medium", bloom="apply")
+        for index in range(4)
+    ]
+    service = LearningService()
+
+    session = _run_linear(
+        service,
+        course_id="course",
+        learner_id="learner",
+        questions=questions,
+        correct_count=3,
+    )
+
+    gate = session.result.bloom_gate
+    assert gate.unlocked_level == BloomLevel.ANALYZE
+    assert gate.next_level == BloomLevel.EVALUATE
+    assert gate.newly_unlocked == [BloomLevel.ANALYZE]
+    assert gate.current_attempts == 0
+    assert "Đã mở khóa Phân tích" in gate.message
+
+    profile_gate = service.bloom_gate(course_id="course", learner_id="learner")
+    assert profile_gate.unlocked_level == BloomLevel.ANALYZE
+    assert profile_gate.newly_unlocked == []
+
+
+def test_bloom_gate_stays_closed_below_sixty_percent():
+    questions = [
+        build_question("course", index, difficulty="medium", bloom="apply")
+        for index in range(4)
+    ]
+    service = LearningService()
+
+    session = _run_linear(
+        service,
+        course_id="course",
+        learner_id="learner",
+        questions=questions,
+        correct_count=2,
+    )
+
+    gate = session.result.bloom_gate
+    assert gate.unlocked_level == BloomLevel.APPLY
+    assert gate.next_level == BloomLevel.ANALYZE
+    assert gate.newly_unlocked == []
+    assert gate.current_attempts == 4
+    assert gate.current_correct == 2
+    assert gate.current_mastery == 0.5
+
+
+def test_bloom_gate_never_relocks_an_unlocked_tier():
+    apply_questions = [
+        build_question("course", index, difficulty="medium", bloom="apply")
+        for index in range(4)
+    ]
+    analyze_questions = [
+        build_question("course", index + 10, difficulty="medium", bloom="analyze")
+        for index in range(4)
+    ]
+    service = LearningService()
+
+    _run_linear(
+        service,
+        course_id="course",
+        learner_id="learner",
+        questions=apply_questions,
+        correct_count=4,
+    )
+    session = _run_linear(
+        service,
+        course_id="course",
+        learner_id="learner",
+        questions=analyze_questions,
+        correct_count=0,
+    )
+
+    gate = session.result.bloom_gate
+    assert gate.unlocked_level == BloomLevel.ANALYZE
+    assert gate.next_level == BloomLevel.EVALUATE
+    assert gate.newly_unlocked == []
+    assert gate.current_attempts == 4
+    assert gate.current_correct == 0
+
+
+def test_exam_access_is_a_placement_probe_until_the_first_exam_completes():
+    questions = [
+        build_question("course", index, difficulty="medium", bloom="apply")
+        for index in range(4)
+    ]
+    service = LearningService()
+
+    before = service.exam_access(course_id="course", learner_id="learner")
+    assert before.placement is True
+    assert before.max_bloom_level == BloomLevel.CREATE
+
+    _run_linear(
+        service,
+        course_id="course",
+        learner_id="learner",
+        questions=questions,
+        correct_count=3,
+    )
+
+    after = service.exam_access(course_id="course", learner_id="learner")
+    assert after.placement is False
+    assert after.max_bloom_level == BloomLevel.ANALYZE
+    assert after.gate.unlocked_level == BloomLevel.ANALYZE
+
+
 def cognitive_item(level, attempts, correct):
     return CognitiveMastery(
         bloom_level=level,

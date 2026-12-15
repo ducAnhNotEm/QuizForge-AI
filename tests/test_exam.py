@@ -307,6 +307,104 @@ def test_second_exam_reuses_bank_questions_when_generation_yields_nothing():
     assert len(services.questions.list(course_id)) == 12
 
 
+def test_gated_exam_fills_a_short_plan_from_the_bank_without_locked_tiers():
+    chunks = [make_chunk(index) for index in range(9)]
+    llm = ExamLLM()
+    client, services = make_client(llm, chunks=chunks)
+    course_id = create_course_with_document(client)
+
+    first = client.post(f"/api/courses/{course_id}/exams", json={})
+    assert first.status_code == 201
+    session = first.json()["data"]["session"]
+    while session["status"] == "in_progress":
+        response = client.post(
+            f"/api/diagnostics/{session['session_id']}/answers",
+            json={
+                "question_id": session["question"]["id"],
+                "selected_option_id": None,
+            },
+        )
+        assert response.status_code == 200
+        session = response.json()["data"]
+    assert session["result"]["bloom_gate"]["unlocked_level"] == "apply"
+
+    # The main batch produces 7/10; coverage-only reuse repairs two chunks.
+    # The tenth slot has no uncovered chunk left, so the old code returned a
+    # 9-question exam and failed the whole request even though the bank had more
+    # allowed-tier questions to fill it.
+    llm.return_counts[2] = 7
+    second = client.post(f"/api/courses/{course_id}/exams", json={})
+    assert second.status_code == 201
+    data = second.json()["data"]
+    coverage = data["coverage"]
+    assert coverage["questions_planned"] == 10
+    assert coverage["questions_generated"] == 9
+    assert coverage["questions_reused"] == 1
+    assert coverage["questions_total"] == 10
+
+    served = set()
+    session = data["session"]
+    while session["status"] == "in_progress":
+        served.add(session["question"]["bloom_level"])
+        response = client.post(
+            f"/api/diagnostics/{session['session_id']}/answers",
+            json={
+                "question_id": session["question"]["id"],
+                "selected_option_id": None,
+            },
+        )
+        assert response.status_code == 200
+        session = response.json()["data"]
+    assert served <= {"remember", "understand", "apply"}
+
+
+def test_second_exam_after_completion_is_gated_by_unlocked_bloom_level():
+    many = [make_chunk(index) for index in range(25)]
+    client, services = make_client(chunks=many)
+    course_id = create_course_with_document(client)
+
+    first = client.post(f"/api/courses/{course_id}/exams", json={}).json()["data"]
+    assert first["access"]["placement"] is True
+
+    session = first["session"]
+    bloom_order = {level: index for index, level in enumerate(BloomLevel)}
+    while session["status"] == "in_progress":
+        question = services.questions.get(session["question"]["id"])
+        if bloom_order[question.bloom_level] <= bloom_order[BloomLevel.ANALYZE]:
+            selected = question.correct_option_id
+        else:
+            selected = next(
+                option_id
+                for option_id in ("A", "B", "C", "D")
+                if option_id != question.correct_option_id
+            )
+        response = client.post(
+            f"/api/diagnostics/{session['session_id']}/answers",
+            json={
+                "question_id": question.id,
+                "selected_option_id": selected,
+            },
+        )
+        assert response.status_code == 200
+        session = response.json()["data"]
+
+    gate = session["result"]["bloom_gate"]
+    assert gate["unlocked_level"] == "evaluate"
+    assert gate["next_level"] == "create"
+    assert gate["newly_unlocked"] == ["analyze", "evaluate"]
+
+    second = client.post(f"/api/courses/{course_id}/exams", json={}).json()["data"]
+    assert second["access"]["placement"] is False
+    assert second["access"]["max_bloom_level"] == "evaluate"
+    assert {item["bloom_level"] for item in second["blueprint"]} == {
+        "remember",
+        "understand",
+        "apply",
+        "analyze",
+        "evaluate",
+    }
+
+
 def test_fallback_fills_every_chunk_without_storing_duplicate_stems():
     llm = ExamLLM()
     llm.fail_until = 6  # main batches and both top-up passes fail

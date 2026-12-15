@@ -208,7 +208,7 @@ uvicorn backend.app:app --reload --port 8000
 | `PATCH` | `/api/questions/{question_id}` | `{"question"?, "options"?: [str], "correct_option_id"?, "explanation"?, "difficulty"?, "bloom_level"?, "evidence_quote"?}` | Sửa câu `draft` rồi validate lại; 409 `QUESTION_NOT_EDITABLE` nếu đã duyệt |
 | `PATCH` | `/api/questions/{question_id}/review` | `{"status": "accepted"\|"rejected"}` | Câu `accepted` bắt buộc có `source_refs` |
 | `POST` | `/api/courses/{course_id}/diagnostics` | `{"learner_id": str, "question_count": 8}` | Tạo bài kiểm tra thích ứng, trả câu hỏi đầu tiên (201) |
-| `POST` | `/api/courses/{course_id}/exams` | `{"learner_id": str?, "question_count": 10-50?, "language": "vi"\|"en"?}` | Luồng học sinh: sinh đề trải đều trên tài liệu, đủ 6 mức Bloom, mở phiên tuyến tính dễ → khó (201) |
+| `POST` | `/api/courses/{course_id}/exams` | `{"learner_id": str?, "question_count": 10-50?, "language": "vi"\|"en"?}` | Luồng học sinh: đề khảo sát đầu tiên đủ 6 mức Bloom, các đề sau chỉ sinh trong mức đã mở khóa; mở phiên tuyến tính dễ → khó (201) |
 | `GET` | `/api/diagnostics/{session_id}` | — | Xem lại phiên đang làm (không phát lại feedback) |
 | `POST` | `/api/diagnostics/{session_id}/answers` | `{"question_id": str, "selected_option_id": "A"\|null}` | Chấm câu hiện tại, trả feedback + câu kế tiếp hoặc kết quả |
 | `GET` | `/api/courses/{course_id}/profile` | `?learner_id=...` | Hồ sơ mastery theo chủ đề và gợi ý hành động |
@@ -488,6 +488,17 @@ Khi câu cuối được trả lời, `question = null` và `result` xuất hi�
       {"...": "đủ 6 tầng; tầng chưa có câu hỏi có attempts = 0 và level = unknown"}
     ],
     "cognitive_level": "apply",
+    "bloom_gate": {
+      "unlocked_level": "analyze",
+      "next_level": "evaluate",
+      "threshold": 0.6,
+      "min_attempts": 3,
+      "current_attempts": 0,
+      "current_correct": 0,
+      "current_mastery": 0.0,
+      "newly_unlocked": ["analyze"],
+      "message": "Đã mở khóa Phân tích. Đề tiếp theo sẽ có câu ở mức này."
+    },
     "weakest_topic": {"...": "TopicMastery yếu nhất"},
     "recommendation": {
       "action": "practice_topic",
@@ -514,6 +525,21 @@ Khi câu cuối được trả lời, `question = null` và `result` xuất hi�
 Đây là MVP có thể giải thích và kiểm thử; khi có dữ liệu thật có thể thay bằng
 Elo/IRT mà không đổi response contract.
 
+#### Mở khóa thang Bloom
+
+- **Ba mức nền tảng luôn mở**: Nhận biết, Thông hiểu, Vận dụng.
+- **Bài đầu tiên** (`sessions == 0`) là bài khảo sát và vẫn mở đủ 6 mức để
+  xếp hạng ban đầu.
+- Sau khi hoàn thành bài đầu tiên, mỗi đề mới chỉ sinh câu tới
+  `bloom_gate.unlocked_level`. Các mức trên bị khóa.
+- Mức kế tiếp mở khi học sinh đạt **≥60%** cộng dồn ở mức đang mở, với tối
+  thiểu **3 câu** đã trả lời ở mức đó. Điều kiện được xét tuần tự từ thấp lên,
+  nên không thể nhảy cóc; một bài có thể mở nhiều mức nếu dữ liệu đã đủ.
+- **Mức đã mở không bị khóa lại** khi làm sai ở đề sau; học sinh chỉ nhận gợi
+  ý ôn tập.
+- `bloom_gate.current_*` mô tả tiến độ ở mức đang mở (dùng để mở mức kế tiếp),
+  `newly_unlocked` chỉ khác rỗng trong kết quả của đề vừa mở khóa.
+
 #### Hồ sơ năng lực
 
 ```http
@@ -535,6 +561,17 @@ Trả `LearnerProfile`:
   "topics": [{"...": "TopicMastery"}],
   "cognitive": [{"...": "CognitiveMastery, luôn đủ 6 tầng"}],
   "cognitive_level": "analyze",
+  "bloom_gate": {
+    "unlocked_level": "analyze",
+    "next_level": "evaluate",
+    "threshold": 0.6,
+    "min_attempts": 3,
+    "current_attempts": 2,
+    "current_correct": 1,
+    "current_mastery": 0.5,
+    "newly_unlocked": [],
+    "message": "Mức Đánh giá đang khóa. Làm tối thiểu 3 câu ở mức Phân tích và đạt ≥60% để mở khóa."
+  },
   "weakest_topic": {"...": "TopicMastery"},
   "recommendation": {"action": "practice_topic", "...": "..."},
   "updated_at": "2026-12-04T08:00:00Z"
@@ -552,7 +589,8 @@ phiên luyện tập ngay, tránh bắt người học tự chọn lại.
 
 Đây là luồng học sinh dùng trong UI 3 tab (Không gian học → Bài kiểm tra →
 Kết quả học tập). Endpoint gộp ba việc: lấy mẫu đều các đoạn tài liệu, sinh đề
-theo blueprint 6 mức Bloom, và mở luôn phiên làm bài tuyến tính.
+theo blueprint các mức Bloom đã mở khóa (bài đầu tiên mở đủ 6 mức để khảo sát),
+và mở luôn phiên làm bài tuyến tính.
 
 ```http
 POST /api/courses/{course_id}/exams
@@ -570,17 +608,22 @@ POST /api/courses/{course_id}/exams
 
 Quy tắc blueprint (`backend/exam_plan.py`):
 
-1. Lấy mẫu đều toàn bộ chunk của môn (không dùng similarity query), tối đa 50.
-2. Số câu mặc định = `clamp(số_chunk, 10, 50)` — đề dài theo tài liệu, không
+1. `GET /profile` cho biết `bloom_gate`. Nếu `sessions == 0`, đây là bài khảo
+   sát đầu tiên: `access.placement = true` và blueprint mở đủ 6 mức. Các bài
+   sau chỉ dùng các mức từ Nhận biết tới `bloom_gate.unlocked_level`.
+2. Lấy mẫu đều toàn bộ chunk của môn (không dùng similarity query), tối đa 50.
+3. Số câu mặc định = `clamp(số_chunk, 10, 50)` — đề dài theo tài liệu, không
    còn mặc định 6–8 câu trung bình.
-3. Khi đề từ 6 câu trở lên, **mỗi mức Bloom có ít nhất 1 câu**; phần dư chia
-   theo trọng số ưu tiên các tầng thấp.
-4. Độ khó đi kèm Bloom: `remember`/`understand` → `easy`, `apply`/`analyze` →
+4. Mỗi mức đang mở có ít nhất 1 câu khi số câu đủ lớn. Đề có mức bị khóa chia
+   đều cho các mức đang mở và dồn phần dư vào mức cao nhất đang mở (mức cần
+   chinh phục để mở khóa tiếp). Đề đã mở đủ 6 mức giữ phân bổ ưu tiên nền tảng
+   (ví dụ 10 câu: `2/2/2/2/1/1`).
+5. Độ khó đi kèm Bloom: `remember`/`understand` → `easy`, `apply`/`analyze` →
    `medium`, `evaluate`/`create` → `hard`.
-5. Đề được sắp xếp theo Bloom tăng dần, nên phiên làm bài đi từ dễ đến khó.
-6. Mỗi chunk được gán cho ít nhất một câu khi tài liệu ngắn hơn số câu; khi tài
+6. Đề được sắp xếp theo Bloom tăng dần, nên phiên làm bài đi từ dễ đến khó.
+7. Mỗi chunk được gán cho ít nhất một câu khi tài liệu ngắn hơn số câu; khi tài
    liệu dài hơn, chunk được lấy mẫu trải đều từ đầu đến cuối.
-7. LLM được gọi theo batch tối đa 10 câu/lần. Câu qua quality gate được lưu
+8. LLM được gọi theo batch tối đa 10 câu/lần. Câu qua quality gate được lưu
    thẳng với `status = "accepted"` để học sinh không phải duyệt thủ công;
    `PATCH /api/questions/{id}/review` vẫn tồn tại cho kho câu hỏi/quản trị.
 
@@ -597,6 +640,21 @@ Response `data` (201):
     {"bloom_level": "evaluate", "difficulty": "hard", "count": 6},
     {"bloom_level": "create", "difficulty": "hard", "count": 6}
   ],
+  "access": {
+    "placement": true,
+    "max_bloom_level": "create",
+    "gate": {
+      "unlocked_level": "apply",
+      "next_level": "analyze",
+      "threshold": 0.6,
+      "min_attempts": 3,
+      "current_attempts": 0,
+      "current_correct": 0,
+      "current_mastery": 0.0,
+      "newly_unlocked": [],
+      "message": "Mức Phân tích đang khóa. Làm tối thiểu 3 câu ở mức Vận dụng và đạt ≥60% để mở khóa."
+    }
+  },
   "coverage": {
     "documents": 2,
     "chunks_total": 120,
@@ -642,6 +700,10 @@ Response `data` (201):
   đoạn chỉ còn thiếu câu sẽ được hỏi ở mức ghi nhớ để tránh lặp lại một mức khó
   vừa thất bại. `retried_slots` và `recovered_slots` cho biết số lượt bù và số
   câu thu được thêm.
+- `access.placement = true` ở bài khảo sát đầu tiên; khi đó blueprint có thể
+  chứa đủ 6 mức dù `gate` mới mở tới Vận dụng. Từ bài thứ hai,
+  `access.max_bloom_level = access.gate.unlocked_level` và mọi batch sinh câu,
+  câu tái sử dụng từ kho lẫn câu bù phủ đều bị giới hạn trong các mức đã mở.
 - Phiên trả về đã ở trạng thái `in_progress`, câu đầu tiên là tầng thấp nhất.
   Trả lời bằng đúng `POST /api/diagnostics/{session_id}/answers`; thứ tự câu
   được giữ nguyên, không nhảy độ khó như chiến lược `adaptive`.
@@ -649,6 +711,10 @@ Response `data` (201):
   `attempts = 0`, `level = "unknown"`) và `cognitive_level` là tầng cao nhất đạt
   tỷ lệ đúng ≥ 60% với **tối thiểu 2 câu**; nếu không tầng nào đủ điều kiện, trả
   `null` (UI hiển thị "Chưa đủ dữ liệu") thay vì gán một tầng may mắn.
+- Kết quả cuối cũng trả `bloom_gate` sau khi đã cộng dồn bài vừa làm. Nếu bài
+  này mở thêm mức, `newly_unlocked` liệt kê các mức đó để UI hiện thông báo; hồ
+  sơ `GET /profile` giữ `newly_unlocked = []` và chỉ còn tiến độ hướng tới mức
+  kế tiếp. Mức đã mở được lưu vào profile SQLite nên không mất khi restart.
 - Hồ sơ `GET /profile` cộng dồn cả `cognitive` và `cognitive_level` qua các đề,
   nên tab Kết quả học tập không cần lưu lịch sử riêng ở trình duyệt.
 - Phiên làm bài vẫn nằm trong RAM: backend restart sẽ mất phiên đang làm, nhưng
