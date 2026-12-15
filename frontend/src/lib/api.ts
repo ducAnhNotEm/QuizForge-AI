@@ -176,7 +176,9 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
     },
 
     deleteDocument: (courseId: string, docId: string) =>
-      requestJson<DocumentRecord & { vectors_deleted: boolean }>(
+      requestJson<
+        DocumentRecord & { vectors_deleted: boolean; questions_deleted: number }
+      >(
         `/api/courses/${encodeURIComponent(courseId)}/documents/${encodeURIComponent(docId)}`,
         { method: "DELETE" },
         fetchImpl

@@ -604,6 +604,44 @@ def test_delete_document_removes_vectors_record_and_concepts():
     assert upload(client, course_id).status_code == 201
 
 
+def test_delete_document_removes_questions_grounded_in_it():
+    client, services = make_client()
+    course_id = create_course(client)
+    uploaded = upload(client, course_id).json()["data"]
+    chunk = RetrievedChunk(
+        chunk_id=f"{uploaded['doc_id']}-0",
+        doc_id=uploaded["doc_id"],
+        course_id=course_id,
+        file_name=uploaded["file_name"],
+        page=None,
+        chunk_index=0,
+        content="Tìm kiếm nhị phân chỉ áp dụng cho mảng đã được sắp xếp trước khi tìm.",
+        distance=0.1,
+        score=0.9,
+    )
+    services.retriever.chunks = [chunk]
+    services.retriever.fallback_chunks = [chunk]
+
+    question = client.post(
+        f"/api/courses/{course_id}/questions/generate", json={}
+    ).json()["data"]["questions"][0]
+    assert question["source_refs"][0]["doc_id"] == uploaded["doc_id"]
+    client.patch(
+        f"/api/questions/{question['id']}/review", json={"status": "accepted"}
+    )
+    assert len(services.questions.list(course_id)) == 1
+
+    response = client.delete(
+        f"/api/courses/{course_id}/documents/{uploaded['doc_id']}"
+    )
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["data"]["questions_deleted"] == 1
+    assert services.questions.list(course_id) == []
+    assert client.get(f"/api/courses/{course_id}/questions").json()["data"] == []
+
+
 def test_delete_document_rejects_unknown_or_wrong_course():
     client, _ = make_client()
     first = create_course(client, "Mon A")

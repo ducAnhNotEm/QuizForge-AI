@@ -18,11 +18,12 @@ def make_question(
     stem="Tìm kiếm nhị phân yêu cầu mảng đã sắp xếp?",
     status=QuestionStatus.DRAFT,
     with_source=True,
+    doc_id="doc-1",
 ):
     source_refs = (
         [
             {
-                "doc_id": "doc-1",
+                "doc_id": doc_id,
                 "file_name": "lesson.txt",
                 "page": 1,
                 "snippet": "Mảng phải được sắp xếp trước khi tìm kiếm nhị phân.",
@@ -84,6 +85,35 @@ def test_same_stem_is_allowed_in_another_course():
     bank.add(make_question(question_id="q_2", course_id="course-2"))
     assert len(bank.list("course-1")) == 1
     assert len(bank.list("course-2")) == 1
+
+
+def test_delete_document_removes_only_questions_citing_it():
+    bank = InMemoryQuestionBank(
+        [
+            make_question("q_1"),
+            make_question(
+                "q_2",
+                stem="Câu hỏi khác đủ dài để hợp lệ?",
+                doc_id="doc-2",
+            ),
+            make_question(
+                "q_3",
+                course_id="course-2",
+                stem="Câu hỏi của môn khác đủ dài?",
+            ),
+        ]
+    )
+
+    removed = bank.delete_document("course-1", "doc-1")
+
+    assert removed == 1
+    assert [q.id for q in bank.list("course-1")] == ["q_2"]
+    assert [q.id for q in bank.list("course-2")] == ["q_3"]
+    with pytest.raises(QuestionNotFoundError):
+        bank.get("q_1")
+    # The stem index is cleaned too, so the same stem can be generated again.
+    bank.add(make_question("q_4"))
+    assert bank.get("q_4").id == "q_4"
 
 
 def test_add_many_is_atomic():

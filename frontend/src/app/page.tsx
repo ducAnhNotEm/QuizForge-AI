@@ -184,7 +184,7 @@ export default function HomePage() {
     const confirmed =
       typeof window === "undefined" ||
       window.confirm(
-        `Xóa tài liệu "${label}"? Nội dung đã lập chỉ mục cũng bị xóa và bạn sẽ cần tải lại file nếu muốn dùng tiếp.`
+        `Xóa tài liệu "${label}"? Nội dung đã lập chỉ mục và các câu hỏi sinh từ tài liệu này cũng bị xóa; bạn sẽ cần tải lại file nếu muốn dùng tiếp.`
       );
     if (!confirmed) return;
 
@@ -192,9 +192,13 @@ export default function HomePage() {
     setUploadError(null);
     setUploadSuccess(null);
     try {
-      await api.deleteDocument(selectedCourseId, docId);
+      const result = await api.deleteDocument(selectedCourseId, docId);
       setDocuments((prev) => prev.filter((doc) => doc.doc_id !== docId));
-      setUploadSuccess(`Đã xóa "${label}" khỏi học phần.`);
+      setUploadSuccess(
+        result.questions_deleted > 0
+          ? `Đã xóa "${label}" khỏi học phần và dọn ${result.questions_deleted} câu hỏi liên quan.`
+          : `Đã xóa "${label}" khỏi học phần.`
+      );
       void refreshCourseData(selectedCourseId);
     } catch (err) {
       setUploadError(

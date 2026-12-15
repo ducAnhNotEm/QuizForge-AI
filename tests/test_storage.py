@@ -31,7 +31,7 @@ from backend.storage import (
 SHA = "ab" * 32
 
 
-def make_question(question_id, course_id, *, stem=None, correct="A"):
+def make_question(question_id, course_id, *, stem=None, correct="A", doc_id="doc-1"):
     stem = stem or f"Câu hỏi {question_id} về cấu trúc dữ liệu?"
     return TargetMCQuestion(
         id=question_id,
@@ -47,7 +47,7 @@ def make_question(question_id, course_id, *, stem=None, correct="A"):
         explanation=f"Giải thích cho câu {question_id}, đủ dài để hợp lệ.",
         source_refs=[
             {
-                "doc_id": "doc-1",
+                "doc_id": doc_id,
                 "file_name": "lesson.pdf",
                 "snippet": "đoạn trích nguồn",
             }
@@ -154,6 +154,44 @@ def test_questions_survive_reopen_with_review_and_edits(tmp_path):
         bank.update("q_2", {"question": first.question})
 
     assert bank.stems(course_id) == [first.question, stored.question]
+    db.close()
+
+
+def test_sqlite_question_bank_forgets_questions_of_a_deleted_document(tmp_path):
+    path = tmp_path / "quizforge.db"
+    db = SqliteDatabase(path)
+    bank = SqliteQuestionBank(db)
+    bank.add(make_question("q_1", "course_1"))
+    bank.add(
+        make_question(
+            "q_2",
+            "course_1",
+            stem="Câu hỏi khác đủ dài để hợp lệ?",
+            doc_id="doc-2",
+        )
+    )
+    bank.add(
+        make_question(
+            "q_3",
+            "course_2",
+            stem="Câu hỏi của môn khác đủ dài?",
+        )
+    )
+
+    removed = bank.delete_document("course_1", "doc-1")
+
+    assert removed == 1
+    assert [q.id for q in bank.list("course_1")] == ["q_2"]
+    assert [q.id for q in bank.list("course_2")] == ["q_3"]
+    with pytest.raises(QuestionNotFoundError):
+        bank.get("q_1")
+    db.close()
+
+    # Deletion is persisted, not just applied to the in-process cache.
+    db = SqliteDatabase(path)
+    bank = SqliteQuestionBank(db)
+    assert [q.id for q in bank.list("course_1")] == ["q_2"]
+    assert len(bank) == 2
     db.close()
 
 
