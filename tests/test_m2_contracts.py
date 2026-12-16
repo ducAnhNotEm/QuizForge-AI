@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import pytest
 from backend.schemas import (
-    ParsedPage,
     ParsedDocument,
     DocumentChunk,
     RetrievalResult,

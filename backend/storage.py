@@ -14,8 +14,9 @@ Design notes:
 * All repositories share one :class:`SqliteDatabase`, which makes ``:memory:``
   databases and cross-repository transactions work, and keeps SQLite's
   single-writer behaviour behind one lock.
-* The schema is created on first open. This is an MVP: there is no migration
-  framework yet, so a breaking schema change means a new database file.
+* The schema is applied idempotently on open and tracked in
+  ``schema_version``; an existing database file without the current version is
+  copied aside (``<name>.bak-<timestamp>``) before the schema is applied.
 
 Typical use::
 
@@ -32,6 +33,8 @@ Typical use::
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -68,8 +71,16 @@ from backend.question_bank import (
 from backend.schemas import DocumentChunk, QuestionStatus, RetrievedChunk, TargetMCQuestion
 
 DEFAULT_DB_FILENAME = "quizforge.db"
+SCHEMA_VERSION = 1
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS courses (
     id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
@@ -112,6 +123,18 @@ CREATE TABLE IF NOT EXISTS learner_profiles (
     payload TEXT NOT NULL,
     PRIMARY KEY (course_id, learner_id)
 );
+
+CREATE TABLE IF NOT EXISTS diagnostic_sessions (
+    session_id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL,
+    learner_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_course_learner
+    ON diagnostic_sessions (course_id, learner_id);
 """
 
 
@@ -153,13 +176,66 @@ class SqliteDatabase:
             resolved.parent.mkdir(parents=True, exist_ok=True)
             self.path = str(resolved.resolve())
         self._lock = threading.RLock()
+        if self.path != ":memory:":
+            self._backup_before_upgrade()
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._apply_schema()
+
+    def _backup_before_upgrade(self) -> None:
+        """Copy an existing older database before applying schema changes."""
+        path = Path(self.path)
+        if not path.exists() or path.stat().st_size == 0:
+            return
+        current: Optional[int] = None
+        has_tables = False
+        try:
+            probe = sqlite3.connect(self.path)
+            try:
+                tables = {
+                    row[0]
+                    for row in probe.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                }
+                has_tables = bool(tables)
+                if "schema_version" in tables:
+                    row = probe.execute(
+                        "SELECT MAX(version) FROM schema_version"
+                    ).fetchone()
+                    if row is not None and row[0] is not None:
+                        current = int(row[0])
+            finally:
+                probe.close()
+        except sqlite3.DatabaseError:
+            # Let the main connection surface a clear error instead of
+            # silently pretending the file was migrated.
+            return
+        if not has_tables or (current is not None and current >= SCHEMA_VERSION):
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = path.with_name(f"{path.name}.bak-{stamp}")
+        shutil.copy2(path, backup)
+        logger.info("backed up %s to %s before schema migration", path, backup)
+
+    def _apply_schema(self) -> None:
+        """Apply the idempotent schema and record the schema version."""
         self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version, applied_at) "
+            "VALUES (?, ?)",
+            (SCHEMA_VERSION, _iso(_utcnow())),
+        )
         self._conn.commit()
+
+    @property
+    def schema_version(self) -> int:
+        row = self.query_one("SELECT MAX(version) AS version FROM schema_version")
+        return int(row["version"]) if row is not None and row["version"] is not None else 0
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -929,3 +1005,86 @@ class SqliteProfileStore:
                 _json(payload),
             ),
         )
+
+
+# --------------------------------------------------------------------------- #
+# Diagnostic sessions
+# --------------------------------------------------------------------------- #
+
+
+class SqliteSessionStore:
+    """SQLite implementation of ``backend.learning.SessionStore``.
+
+    Sessions are stored as JSON payloads keyed by ``session_id``. Expired rows
+    are filtered on load and can be removed in bulk by ``cleanup_expired``.
+    """
+
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def load(self, session_id: str) -> Optional[dict[str, Any]]:
+        row = self._db.query_one(
+            "SELECT payload, expires_at FROM diagnostic_sessions "
+            "WHERE session_id = ?",
+            (session_id,),
+        )
+        if row is None:
+            return None
+        expires_at = _parse_datetime(row["expires_at"])
+        if expires_at is not None and expires_at <= _utcnow():
+            return None
+        try:
+            payload = json.loads(row["payload"])
+        except json.JSONDecodeError:
+            logger.warning("stored session %s has invalid JSON payload", session_id)
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def save(
+        self,
+        session_id: str,
+        *,
+        course_id: str,
+        learner_id: str,
+        status: str,
+        payload: dict[str, Any],
+        updated_at: datetime,
+        expires_at: Optional[datetime] = None,
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO diagnostic_sessions "
+            "(session_id, course_id, learner_id, status, payload, updated_at, "
+            "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET "
+            "course_id = excluded.course_id, "
+            "learner_id = excluded.learner_id, "
+            "status = excluded.status, "
+            "payload = excluded.payload, "
+            "updated_at = excluded.updated_at, "
+            "expires_at = excluded.expires_at",
+            (
+                session_id,
+                course_id,
+                learner_id,
+                status,
+                _json(payload),
+                _iso(updated_at),
+                _iso(expires_at) if expires_at is not None else None,
+            ),
+        )
+
+    def delete(self, session_id: str) -> None:
+        self._db.execute(
+            "DELETE FROM diagnostic_sessions WHERE session_id = ?",
+            (session_id,),
+        )
+
+    def cleanup_expired(self, *, now: Optional[datetime] = None) -> int:
+        cutoff = _iso(now or _utcnow())
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM diagnostic_sessions "
+                "WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (cutoff,),
+            )
+            return int(cursor.rowcount or 0)

@@ -4,11 +4,11 @@ This is the integration layer the README and ``docs/API_CONTRACT.md`` already
 promise: it wires the existing parsing, indexing, retrieval, generation and
 quality-gate modules behind the endpoints the frontend needs.
 
-Storage is intentionally abstracted behind ``backend.catalog.CourseCatalog`` and
-``backend.question_bank.InMemoryQuestionBank``. Both are in-memory reference
-implementations, so the API can be exercised end-to-end before the team picks a
-database. ``create_app(services=...)`` accepts replacements, which keeps tests
-offline and lets a future SQL repository drop in without touching the routes.
+Storage is abstracted behind ``CourseCatalog``, ``QuestionBank`` and
+``ConceptCatalog``, with SQLite implementations used by default through
+``AppServices.from_environment()``. ``create_app(services=...)`` accepts
+replacements, which keeps tests offline and lets alternative repositories drop
+in without touching the routes.
 
 Run locally::
 
@@ -23,16 +23,22 @@ Every response follows the wrapper in ``docs/API_CONTRACT.md`` section 6:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
+import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Sequence
 
-from fastapi import FastAPI, File, Query, UploadFile
+from fastapi import FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -80,6 +86,7 @@ from backend.embeddings import EmbeddingError
 from backend.exam_context import assemble_context
 from backend.exam_plan import (
     MAX_EXAM_QUESTIONS,
+    MAX_QUESTIONS_PER_BATCH,
     MIN_EXAM_QUESTIONS,
     ExamSlot,
     build_exam_blueprint,
@@ -115,6 +122,8 @@ from backend.question_bank import (
     QuestionNotFoundError,
 )
 from backend.quality_gate import QualityGateError
+from backend.rate_limit import SlidingWindowRateLimiter
+from backend.redaction import redact_exception, redact_secrets, redact_value
 from backend.retrieval import (
     DEFAULT_KEYWORD_WEIGHT,
     DEFAULT_MAX_DISTANCE,
@@ -137,8 +146,64 @@ from backend.schemas import (
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 20
 MAX_AUTO_CONCEPTS = 8
+DEFAULT_SESSION_TTL_DAYS = 7.0
+DEFAULT_RATE_LIMIT_PER_MINUTE = 30
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_non_negative_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "invalid %s=%r; using %s",
+            name,
+            raw,
+            default,
+        )
+        return default
+    if not math.isfinite(value) or value < 0:
+        logger.warning(
+            "out-of-range %s=%r; using %s",
+            name,
+            raw,
+            default,
+        )
+        return default
+    return value
+
+
+def _session_ttl_days() -> float:
+    return _parse_non_negative_float_env(
+        "QUIZFORGE_SESSION_TTL_DAYS", DEFAULT_SESSION_TTL_DAYS
+    )
+
+
+def _rate_limit_per_minute() -> int:
+    raw = os.getenv("QUIZFORGE_RATE_LIMIT_PER_MINUTE", "").strip()
+    if not raw:
+        return DEFAULT_RATE_LIMIT_PER_MINUTE
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "invalid QUIZFORGE_RATE_LIMIT_PER_MINUTE=%r; using %s",
+            raw,
+            DEFAULT_RATE_LIMIT_PER_MINUTE,
+        )
+        return DEFAULT_RATE_LIMIT_PER_MINUTE
+    if value < 0:
+        logger.warning(
+            "out-of-range QUIZFORGE_RATE_LIMIT_PER_MINUTE=%r; using %s",
+            raw,
+            DEFAULT_RATE_LIMIT_PER_MINUTE,
+        )
+        return DEFAULT_RATE_LIMIT_PER_MINUTE
+    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -158,6 +223,7 @@ class AppServices:
     retriever: Optional[CourseRetriever] = None
     llm_client: Optional[LLMClient] = None
     learning: LearningService = field(default_factory=LearningService)
+    rate_limiter: Optional[SlidingWindowRateLimiter] = None
     max_upload_bytes: int = MAX_FILE_SIZE_BYTES
     default_top_k: int = DEFAULT_TOP_K
     neighbor_window: int = 1
@@ -186,6 +252,7 @@ class AppServices:
                 SqliteDatabase,
                 SqliteProfileStore,
                 SqliteQuestionBank,
+                SqliteSessionStore,
                 default_db_path,
             )
 
@@ -198,12 +265,21 @@ class AppServices:
                 exc_info=True,
             )
             return cls()
+        session_store = SqliteSessionStore(database)
+        try:
+            removed = session_store.cleanup_expired()
+            if removed:
+                logger.info("removed %d expired diagnostic session(s)", removed)
+        except Exception:  # pragma: no cover - disk failure at startup
+            logger.warning("could not clean up expired sessions", exc_info=True)
         return cls(
             courses=SqliteCourseCatalog(database),
             questions=SqliteQuestionBank(database),
             concepts=SqliteConceptCatalog(database),
             learning=LearningService(
-                profile_store=SqliteProfileStore(database)
+                profile_store=SqliteProfileStore(database),
+                session_store=session_store,
+                session_ttl_days=_session_ttl_days(),
             ),
             storage_backend=f"sqlite:{database.path}",
         )
@@ -301,25 +377,202 @@ class ApiError(Exception):
         code: str,
         message: str,
         details: Optional[dict[str, Any]] = None,
+        *,
+        headers: Optional[dict[str, str]] = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details or {}
+        self.headers = headers or {}
 
 
-def _error_response(status_code: int, code: str, message: str, details=None) -> JSONResponse:
-    return JSONResponse(
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$")
+_REQUEST_ID_VAR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "quizforge_request_id", default=None
+)
+
+
+def _normalize_request_id(raw: Optional[str]) -> str:
+    if raw:
+        candidate = raw.strip()
+        if _REQUEST_ID_PATTERN.fullmatch(candidate):
+            return candidate
+    return uuid.uuid4().hex
+
+
+def _current_request_id() -> Optional[str]:
+    return _REQUEST_ID_VAR.get()
+
+
+def _log_json(level: int, payload: dict[str, Any], *, extra_text: str = "") -> None:
+    message = json.dumps(payload, ensure_ascii=False)
+    if extra_text:
+        message = f"{message}\n{extra_text}"
+    logger.log(level, message, extra={"request_id": payload.get("request_id")})
+
+
+def _log_unexpected_error(
+    exc: BaseException,
+    *,
+    request_id: Optional[str],
+    method: str,
+    path: str,
+) -> None:
+    from logging import ERROR
+
+    _log_json(
+        ERROR,
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": "ERROR",
+            "event": "unhandled_error",
+            "request_id": request_id,
+            "method": method,
+            "path": path,
+        },
+        extra_text=redact_exception(exc),
+    )
+
+
+class RequestIdMiddleware:
+    """Attach a safe request id, structured request logging, and JSON 500 fallback."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_request_id = None
+        for key, value in scope.get("headers") or []:
+            if key.lower() == b"x-request-id":
+                raw_request_id = value.decode("latin-1", errors="ignore")
+                break
+        request_id = _normalize_request_id(raw_request_id)
+        scope.setdefault("state", {})["request_id"] = request_id
+        token = _REQUEST_ID_VAR.set(request_id)
+        started = time.perf_counter()
+        status_code = 500
+        response_started = False
+
+        async def send_with_request_id(message):
+            nonlocal status_code, response_started
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 500))
+                response_started = True
+                headers = [
+                    (key, value)
+                    for key, value in message.get("headers") or []
+                    if key.lower() != b"x-request-id"
+                ]
+                headers.append(
+                    (b"x-request-id", request_id.encode("latin-1", errors="ignore"))
+                )
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        except Exception as exc:
+            if response_started:
+                raise
+            status_code = 500
+            _log_unexpected_error(
+                exc,
+                request_id=request_id,
+                method=str(scope.get("method", "")),
+                path=str(scope.get("path", "")),
+            )
+            response = _error_response(
+                500,
+                "INTERNAL_ERROR",
+                "Máy chủ gặp lỗi không mong muốn. Vui lòng thử lại.",
+                request_id=request_id,
+            )
+            await response(scope, receive, send_with_request_id)
+        finally:
+            _REQUEST_ID_VAR.reset(token)
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            _log_json(
+                logging.INFO,
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "level": "INFO",
+                    "event": "http_request",
+                    "request_id": request_id,
+                    "method": str(scope.get("method", "")),
+                    "path": str(scope.get("path", "")),
+                    "status": status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
+
+
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details=None,
+    *,
+    request_id: Optional[str] = None,
+    headers: Optional[dict[str, str]] = None,
+) -> JSONResponse:
+    safe_details = redact_value(dict(details or {}))
+    resolved_request_id = request_id or _current_request_id()
+    if resolved_request_id:
+        safe_details.setdefault("request_id", resolved_request_id)
+    response = JSONResponse(
         status_code=status_code,
         content={
             "success": False,
             "error": {
                 "code": code,
-                "message": message,
-                "details": details or {},
+                "message": redact_secrets(message),
+                "details": safe_details,
             },
         },
+        headers=headers,
+    )
+    if resolved_request_id:
+        response.headers["X-Request-ID"] = resolved_request_id
+    return response
+
+
+def _rate_limit_identity(request: Request, learner_id: Optional[str] = None) -> str:
+    if learner_id and learner_id.strip():
+        return f"learner:{learner_id.strip()[:100]}"
+    host = request.client.host if request.client is not None else None
+    return f"ip:{host or 'unknown'}"
+
+
+def _enforce_rate_limit(
+    request: Request,
+    app: FastAPI,
+    endpoint: str,
+    *,
+    learner_id: Optional[str] = None,
+) -> None:
+    limiter = getattr(app.state, "rate_limiter", None)
+    if limiter is None:
+        return
+    result = limiter.check(endpoint, _rate_limit_identity(request, learner_id))
+    if result.allowed:
+        return
+    retry_after = max(1, math.ceil(result.retry_after_seconds))
+    raise ApiError(
+        429,
+        "RATE_LIMITED",
+        "Thao tác quá nhanh. Vui lòng thử lại sau ít giây.",
+        {
+            "scope": endpoint,
+            "limit_per_minute": limiter.limit_per_minute,
+            "retry_after_seconds": retry_after,
+        },
+        headers={"Retry-After": str(retry_after)},
     )
 
 
@@ -374,6 +627,10 @@ def _concept_data(concept: ConceptRecord) -> dict[str, Any]:
 def create_app(services: Optional[AppServices] = None) -> FastAPI:
     """Build the app around an explicit ``AppServices`` bundle."""
     services = services or AppServices.from_environment()
+    try:
+        services.learning.cleanup_expired_sessions()
+    except Exception:  # pragma: no cover - disk failure at startup
+        logger.warning("could not clean up expired sessions", exc_info=True)
     if services.learning.concept_name_resolver is None:
         # Concept ids are opaque hashes; bind a resolver so diagnostic feedback
         # and the learner profile show "Mạng cảm biến không dây" instead of
@@ -393,10 +650,15 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
     app.state.services = services
     app.state.retriever_cache = None
     app.state.retriever_lock = threading.Lock()
-    app.state.upload_lock = None
+    app.state.upload_locks = None
+    app.state.exam_locks = None
+    app.state.rate_limiter = services.rate_limiter or SlidingWindowRateLimiter(
+        limit_per_minute=_rate_limit_per_minute()
+    )
 
     _register_error_handlers(app)
     _register_cors(app)
+    app.add_middleware(RequestIdMiddleware)
 
     # ------------------------------------------------------------- health
 
@@ -431,7 +693,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
     async def upload_document(
         course_id: str, file: UploadFile = File(...)
     ) -> JSONResponse:
-        course = services.courses.get_course(course_id)
+        services.courses.get_course(course_id)
         file_name = Path(file.filename or "upload").name
         suffix = Path(file_name).suffix.lower().lstrip(".")
         if suffix not in SUPPORTED_EXTENSIONS:
@@ -442,9 +704,10 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 {"file_name": file_name},
             )
 
-        # Serialize uploads so the duplicate-hash check and the index write
-        # cannot interleave for the same course.
-        async with _upload_lock(app):
+        # Serialize uploads per course so the duplicate-hash check and the
+        # index write cannot interleave for the same course, while uploads to
+        # different courses can still run concurrently.
+        async with _resource_lock(app, "upload_locks", course_id):
             with tempfile.TemporaryDirectory(prefix="quizforge_upload_") as tmp:
                 target = Path(tmp) / file_name
                 size = await _write_upload(file, target, services.max_upload_bytes)
@@ -647,8 +910,13 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
     # ---------------------------------------------------------- questions
 
     @app.post("/api/courses/{course_id}/questions/generate")
-    async def generate(course_id: str, payload: GenerateQuestionsRequest) -> JSONResponse:
+    async def generate(
+        course_id: str,
+        payload: GenerateQuestionsRequest,
+        request: Request,
+    ) -> JSONResponse:
         course = services.courses.get_course(course_id)
+        _enforce_rate_limit(request, app, "questions.generate")
         retriever = _get_retriever(app, services)
 
         course_concepts = services.concepts.list(course_id)
@@ -862,8 +1130,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
 
     # ------------------------------------------------------------ exam flow
 
-    @app.post("/api/courses/{course_id}/exams", status_code=201)
-    async def create_exam(
+    async def _create_exam_impl(
         course_id: str, payload: CreateExamRequest
     ) -> JSONResponse:
         """Generate a full-coverage exam and open its linear session.
@@ -922,6 +1189,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
         accepted: list[TargetMCQuestion] = []
         stored: list[TargetMCQuestion] = []
         reused: list[TargetMCQuestion] = []
+        reused_slot_indices: set[int] = set()
         fallback: list[TargetMCQuestion] = []
         rejected_count = 0
         failed_batches: list[dict[str, object]] = []
@@ -1108,6 +1376,55 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                         covered_tiers.add(question.bloom_level)
                         break
 
+        def _prefill_existing() -> None:
+            """Reuse accepted bank questions that match planned slots exactly.
+
+            Matching both the chunk and the Bloom tier preserves the blueprint's
+            coverage and easy -> hard ramp while skipping paid LLM calls for
+            slots the course bank can already fill. Only unlocked tiers are
+            eligible, and each question is used at most once per exam.
+            """
+            pool = [
+                question
+                for question in existing
+                if question.status == QuestionStatus.ACCEPTED
+                and question.bloom_level in allowed_levels
+            ]
+            if not pool:
+                return
+            used_ids = {question.id for question in reused}
+            for slot in blueprint.slots:
+                chunk_id = slot.chunk.chunk_id
+                match = next(
+                    (
+                        question
+                        for question in pool
+                        if question.id not in used_ids
+                        and question.bloom_level == slot.bloom_level
+                        and any(
+                            ref.chunk_id == chunk_id
+                            for ref in question.source_refs
+                        )
+                    ),
+                    None,
+                )
+                if match is None:
+                    continue
+                reused.append(match)
+                used_ids.add(match.id)
+                reused_slot_indices.add(slot.index)
+
+        def _pending_batches() -> list[list[ExamSlot]]:
+            pending = [
+                slot
+                for slot in blueprint.slots
+                if slot.index not in reused_slot_indices
+            ]
+            return [
+                pending[offset : offset + MAX_QUESTIONS_PER_BATCH]
+                for offset in range(0, len(pending), MAX_QUESTIONS_PER_BATCH)
+            ]
+
         def _topup_slots() -> list:
             """Slots that repair a missing Bloom tier or an uncovered chunk."""
             covered = _covered_chunks()
@@ -1166,7 +1483,7 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
 
         async def _run_batches(llm_client: LLMClient) -> None:
             nonlocal retried_slots, recovered_slots
-            for batch in blueprint.batches():
+            for batch in _pending_batches():
                 try:
                     await _generate_batch(llm_client, batch)
                 except LLMConfigurationError:
@@ -1188,8 +1505,8 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 candidates = _topup_slots()
                 if not candidates or retried_slots >= max_topup_slots:
                     break
-                for offset in range(0, len(candidates), 10):
-                    batch = candidates[offset : offset + 10]
+                for offset in range(0, len(candidates), MAX_QUESTIONS_PER_BATCH):
+                    batch = candidates[offset : offset + MAX_QUESTIONS_PER_BATCH]
                     # Drop slots that an earlier repair batch already covered.
                     covered = _covered_chunks()
                     covered_tiers = _covered_tiers()
@@ -1232,8 +1549,8 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                 candidates = _fallback_slots()
                 if not candidates:
                     break
-                for offset in range(0, len(candidates), 10):
-                    batch = candidates[offset : offset + 10]
+                for offset in range(0, len(candidates), MAX_QUESTIONS_PER_BATCH):
+                    batch = candidates[offset : offset + MAX_QUESTIONS_PER_BATCH]
                     covered = _covered_chunks()
                     covered_tiers = _covered_tiers()
                     batch = [
@@ -1268,11 +1585,13 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
                         len(accepted) + len(fallback) - before
                     )
 
-        if services.llm_client is not None:
-            await _run_batches(services.llm_client)
-        else:
-            async with LLMClient.from_env() as llm_client:
-                await _run_batches(llm_client)
+        _prefill_existing()
+        if _pending_batches():
+            if services.llm_client is not None:
+                await _run_batches(services.llm_client)
+            else:
+                async with LLMClient.from_env() as llm_client:
+                    await _run_batches(llm_client)
 
         # A plan can have more slots than chunks, and a locked tier can block the
         # only bank question for a chunk. Coverage repair can therefore leave the
@@ -1386,6 +1705,22 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             status_code=201,
         )
 
+    @app.post("/api/courses/{course_id}/exams", status_code=201)
+    async def create_exam(
+        course_id: str,
+        payload: CreateExamRequest,
+        request: Request,
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        _enforce_rate_limit(
+            request, app, "exams", learner_id=payload.learner_id
+        )
+        # One exam generation per course at a time: otherwise two concurrent
+        # clicks can both pay for LLM batches, race on unique question stems,
+        # and turn the loser into a confusing 409 error.
+        async with _resource_lock(app, "exam_locks", course_id):
+            return await _create_exam_impl(course_id, payload)
+
     # --------------------------------------------------- adaptive diagnostic
 
     @app.post("/api/courses/{course_id}/diagnostics", status_code=201)
@@ -1471,19 +1806,25 @@ async def _write_upload(file: UploadFile, target: Path, max_bytes: int) -> int:
     return size
 
 
-def _upload_lock(app: FastAPI) -> asyncio.Lock:
-    """Return an upload lock bound to the current event loop.
+def _resource_lock(app: FastAPI, bucket: str, key: str) -> asyncio.Lock:
+    """Return a lazily created lock bound to the current event loop.
 
     ``asyncio.Lock`` binds to a loop on first contention. Creating it at app
     construction breaks test clients (and reloads) that run requests on more
-    than one loop, so bind lazily and replace it when the loop changes.
+    than one loop, so bind lazily and replace the bucket when the loop changes.
+    Locking per resource key keeps unrelated courses from blocking each other.
     """
     loop = asyncio.get_running_loop()
-    current = getattr(app.state, "upload_lock", None)
-    if current is None or current[0] is not loop:
-        current = (loop, asyncio.Lock())
-        app.state.upload_lock = current
-    return current[1]
+    state = getattr(app.state, bucket, None)
+    if state is None or state[0] is not loop:
+        state = (loop, {})
+        setattr(app.state, bucket, state)
+    locks: dict[str, asyncio.Lock] = state[1]
+    lock = locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[key] = lock
+    return lock
 
 
 def _retrieval_max_distance() -> float:
@@ -1558,13 +1899,20 @@ def _register_cors(app: FastAPI) -> None:
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["X-Request-ID"],
         )
 
 
 def _register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def handle_api_error(request, exc: ApiError) -> JSONResponse:
-        return _error_response(exc.status_code, exc.code, exc.message, exc.details)
+        return _error_response(
+            exc.status_code,
+            exc.code,
+            exc.message,
+            exc.details,
+            headers=exc.headers,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request, exc: RequestValidationError) -> JSONResponse:
@@ -1730,6 +2078,25 @@ def _register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ValueError)
     async def handle_value_error(request, exc: ValueError) -> JSONResponse:
         return _error_response(422, "INVALID_QUESTION", str(exc))
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request, exc: Exception) -> JSONResponse:
+        # Keep the JSON envelope even for unexpected failures so the UI shows a
+        # readable message instead of an "invalid JSON response" parse error.
+        # Details stay in server logs; clients only get a correlation hint.
+        request_id = getattr(request.state, "request_id", None) or _current_request_id()
+        _log_unexpected_error(
+            exc,
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+        )
+        return _error_response(
+            500,
+            "INTERNAL_ERROR",
+            "Máy chủ gặp lỗi không mong muốn. Vui lòng thử lại.",
+            request_id=request_id,
+        )
 
 
 app = create_app()

@@ -207,7 +207,7 @@ def test_pdf_magic_bytes_tolerant_with_leading_bytes(tmp_path):
     pdf_path = tmp_path / "scanner_comment.pdf"
     # Create valid minimal PDF content
     writer = pypdf.PdfWriter()
-    page = writer.add_blank_page(width=100, height=100)
+    writer.add_blank_page(width=100, height=100)
     buf = io.BytesIO()
     writer.write(buf)
     pdf_bytes = buf.getvalue()
