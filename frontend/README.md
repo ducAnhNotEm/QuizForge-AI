@@ -16,7 +16,7 @@ $env:GEMINI_API_KEY = "<API_KEY_CUA_BAN>"
 uvicorn backend.app:app --reload --port 8000
 ```
 
-> **Lưu ý Embedding (RAG):** Upload tài liệu (`POST /documents`) và tìm kiếm ngữ nghĩa (`GET /search`) hiện dùng Ollama (`embeddinggemma` tại `http://127.0.0.1:11434`).
+> **Lưu ý Embedding (RAG):** Upload tài liệu (`POST /documents`) và tìm kiếm ngữ nghĩa (`GET /search`) dùng embedding provider cấu hình qua `QUIZFORGE_EMBEDDING_PROVIDER` (`ollama` mặc định với `embeddinggemma` tại `http://127.0.0.1:11434`, hoặc `gemini` / `openai`). Xem `backend/.env.example` để cấu hình.
 
 ### 2. Bật Next.js Frontend (cổng 3000)
 

@@ -70,6 +70,29 @@ test("createQuizForgeClient maps backend error envelope and Ollama hint", async 
   );
 });
 
+test("requestJson aborts slow requests with REQUEST_TIMEOUT", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const mockFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      });
+    });
+  }) as typeof fetch;
+
+  const client = createQuizForgeClient(mockFetch);
+  const pending = client.getHealth();
+  const assertion = assert.rejects(pending, (err: unknown) => {
+    assert.ok(err instanceof QuizForgeApiError);
+    assert.equal(err.code, "REQUEST_TIMEOUT");
+    assert.match(err.message, /60 giây/);
+    assert.match(err.hint, /quá lâu/i);
+    return true;
+  });
+  t.mock.timers.tick(60_000);
+  await assertion;
+});
+
 test("adaptive diagnostic client sends learner id, answers, and reads profile", async () => {
   const calls: Array<{ url: string; method: string; body: string | null }> = [];
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -199,6 +222,27 @@ test("diagnostic readiness errors explain the minimum question count", () => {
     "cần ít nhất 4 câu hỏi"
   );
   assert.match(error.hint, /4 câu/);
+});
+
+test("error hints expose the backend request id when provided", () => {
+  const error = new QuizForgeApiError(
+    500,
+    "INTERNAL_ERROR",
+    "Lỗi máy chủ",
+    { request_id: "req-12345678" }
+  );
+  assert.equal(error.requestId, "req-12345678");
+  assert.match(error.hint, /Mã yêu cầu: req-12345678/);
+});
+
+test("rate limit hints include the retry delay", () => {
+  const error = new QuizForgeApiError(
+    429,
+    "RATE_LIMITED",
+    "Thao tác quá nhanh",
+    { retry_after_seconds: 7 }
+  );
+  assert.match(error.hint, /thử lại sau 7 giây/i);
 });
 
 test("computeMasteryOverview aggregates Bloom tiers and weakest topics accurately", () => {

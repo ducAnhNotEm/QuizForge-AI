@@ -212,7 +212,8 @@ export default function HomePage() {
   };
 
   const handleStartExam = async () => {
-    if (!selectedCourseId) return;
+    const courseId = selectedCourseId;
+    if (!courseId) return;
     setExamStarting(true);
     setExamError(null);
     setExamSession(null);
@@ -221,7 +222,7 @@ export default function HomePage() {
     setExamBlueprint([]);
     setExamAccess(null);
     try {
-      const created = await api.createExam(selectedCourseId, {
+      const created = await api.createExam(courseId, {
         learner_id: learnerId,
       });
       setExamSession(created.session);
@@ -229,13 +230,20 @@ export default function HomePage() {
       setExamBlueprint(created.blueprint);
       setExamAccess(created.access);
       setActiveTab("exam");
-      const [qs, h] = await Promise.all([
-        api.listQuestions(selectedCourseId),
+      // Secondary refreshes must not surface as "cannot create exam" errors
+      // after the exam session already exists.
+      void Promise.allSettled([
+        api.listQuestions(courseId),
         api.getHealth(),
-      ]);
-      setQuestions(qs);
-      setHealth(h);
-      void refreshProfile(selectedCourseId, learnerId);
+      ]).then(([questionsResult, healthResult]) => {
+        if (questionsResult.status === "fulfilled") {
+          setQuestions(questionsResult.value);
+        }
+        if (healthResult.status === "fulfilled") {
+          setHealth(healthResult.value);
+        }
+      });
+      void refreshProfile(courseId, learnerId);
     } catch (err) {
       setExamError(
         err instanceof QuizForgeApiError
