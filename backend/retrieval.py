@@ -367,22 +367,34 @@ class CourseRetriever:
         )
 
     def retrieve_fallback(
-        self, *, course_id: str, top_k: int = DEFAULT_TOP_K
+        self,
+        *,
+        course_id: str,
+        top_k: int = DEFAULT_TOP_K,
+        doc_id: str | None = None,
     ) -> RetrievalResult:
         """Fetch course chunks without a similarity query.
 
         Used only for question generation when the similarity query matches
         nothing -- typically because the course name never appears in the
-        material. Chunks are sampled evenly so several documents/topics are
-        represented; ``score`` stays ``None`` because no vector comparison ran.
+        material -- and for document summaries in the tutor. Chunks are
+        sampled evenly so several documents/topics are represented; ``score``
+        stays ``None`` because no vector comparison ran. ``doc_id`` narrows the
+        sample to one document while still enforcing the course boundary.
         """
         if not isinstance(course_id, str) or not course_id.strip():
             raise ValueError("course_id must not be empty.")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k must be a positive integer.")
+        if doc_id is not None and (not isinstance(doc_id, str) or not doc_id.strip()):
+            raise ValueError("doc_id must not be empty when provided.")
 
         getter = getattr(self.vector_store, "get_chunks", None)
         chunks = getter(course_id=course_id.strip()) if callable(getter) else []
+        if doc_id is not None:
+            chunks = [
+                chunk for chunk in chunks if chunk.doc_id == doc_id.strip()
+            ]
         sampled = _sample_evenly(chunks, top_k)
         return RetrievalResult.from_chunks(
             course_id=course_id.strip(),

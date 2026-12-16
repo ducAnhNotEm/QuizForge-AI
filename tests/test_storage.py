@@ -30,6 +30,7 @@ from backend.schemas import (
     TargetMCQuestion,
 )
 from backend.storage import (
+    SCHEMA_VERSION,
     SqliteConceptCatalog,
     SqliteCourseCatalog,
     SqliteDatabase,
@@ -367,7 +368,7 @@ def test_database_backs_up_old_schema_and_records_version(tmp_path):
 
     db = SqliteDatabase(path)
     try:
-        assert db.schema_version == 1
+        assert db.schema_version == SCHEMA_VERSION
         backups = list(tmp_path.glob("quizforge.db.bak-*"))
         assert len(backups) == 1
         backup = sqlite3.connect(backups[0])
@@ -387,7 +388,7 @@ def test_database_backs_up_old_schema_and_records_version(tmp_path):
 
     reopened = SqliteDatabase(path)
     try:
-        assert reopened.schema_version == 1
+        assert reopened.schema_version == SCHEMA_VERSION
     finally:
         reopened.close()
     assert len(list(tmp_path.glob("quizforge.db.bak-*"))) == 1

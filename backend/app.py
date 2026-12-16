@@ -142,6 +142,15 @@ from backend.schemas import (
     QuestionStatus,
     TargetMCQuestion,
 )
+from backend.tutor import (
+    AssistantStore,
+    ConversationLocks,
+    InMemoryAssistantStore,
+    TutorError,
+    TutorLimits,
+    TutorService,
+    assistant_enabled_from_env,
+)
 
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 20
@@ -223,6 +232,8 @@ class AppServices:
     retriever: Optional[CourseRetriever] = None
     llm_client: Optional[LLMClient] = None
     learning: LearningService = field(default_factory=LearningService)
+    assistant_store: AssistantStore = field(default_factory=InMemoryAssistantStore)
+    assistant_locks: ConversationLocks = field(default_factory=ConversationLocks)
     rate_limiter: Optional[SlidingWindowRateLimiter] = None
     max_upload_bytes: int = MAX_FILE_SIZE_BYTES
     default_top_k: int = DEFAULT_TOP_K
@@ -247,6 +258,7 @@ class AppServices:
             return cls()
         try:
             from backend.storage import (
+                SqliteAssistantStore,
                 SqliteConceptCatalog,
                 SqliteCourseCatalog,
                 SqliteDatabase,
@@ -281,6 +293,7 @@ class AppServices:
                 session_store=session_store,
                 session_ttl_days=_session_ttl_days(),
             ),
+            assistant_store=SqliteAssistantStore(database),
             storage_backend=f"sqlite:{database.path}",
         )
 
@@ -361,6 +374,17 @@ class CreateExamRequest(BaseModel):
         description="Bỏ trống để số câu co giãn theo lượng tài liệu.",
     )
     language: Literal["vi", "en"] = "vi"
+
+
+class AssistantChatRequest(BaseModel):
+    """One tutor turn. Length is checked in the service so the limit can be
+    configured by environment while still returning the contract error code."""
+
+    learner_id: str = Field(default="local-learner", min_length=1, max_length=100)
+    document_id: Optional[str] = Field(default=None, max_length=100)
+    conversation_id: Optional[str] = Field(default=None, max_length=100)
+    message: str = Field(min_length=1, max_length=10_000)
+    mode: Literal["qa", "explain", "summary"] = "qa"
 
 
 # --------------------------------------------------------------------------- #
@@ -608,6 +632,35 @@ def _question_data(question: TargetMCQuestion) -> dict[str, Any]:
     return question.model_dump(mode="json")
 
 
+def _ensure_assistant_enabled() -> None:
+    if not assistant_enabled_from_env():
+        raise ApiError(
+            503,
+            "ASSISTANT_DISABLED",
+            "Trợ lý học tập đang tạm tắt.",
+            {"enabled": False},
+        )
+
+
+def _tutor_service(
+    app: FastAPI,
+    services: AppServices,
+    *,
+    retriever: Optional[CourseRetriever] = None,
+) -> TutorService:
+    return TutorService(
+        store=services.assistant_store,
+        courses=services.courses,
+        retriever=retriever,
+        learning=services.learning,
+        llm_client=services.llm_client,
+        limits=TutorLimits.from_env(),
+        keyword_weight=services.keyword_weight,
+        neighbor_window=services.neighbor_window,
+        locks=services.assistant_locks,
+    )
+
+
 def _concept_data(concept: ConceptRecord) -> dict[str, Any]:
     return {
         "concept_id": concept.concept_id,
@@ -849,6 +902,92 @@ def create_app(services: Optional[AppServices] = None) -> FastAPI:
             neighbor_window=neighbor_window,
         )
         return _ok(result.model_dump(mode="json"))
+
+    # ------------------------------------------------------ assistant tutor
+
+    @app.post("/api/courses/{course_id}/assistant/chat")
+    async def assistant_chat(
+        course_id: str,
+        payload: AssistantChatRequest,
+        request: Request,
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        _ensure_assistant_enabled()
+        _enforce_rate_limit(
+            request, app, "assistant.chat", learner_id=payload.learner_id
+        )
+        retriever = _get_retriever(app, services)
+        service = _tutor_service(app, services, retriever=retriever)
+        questions = await run_in_threadpool(
+            services.questions.list, course_id
+        )
+        answer = await service.answer(
+            course_id=course_id,
+            learner_id=payload.learner_id,
+            message=payload.message,
+            document_id=payload.document_id,
+            conversation_id=payload.conversation_id,
+            mode=payload.mode,
+            questions=questions,
+        )
+        return _ok(answer.model_dump(mode="json"))
+
+    @app.get("/api/courses/{course_id}/assistant/conversations")
+    async def list_assistant_conversations(
+        course_id: str,
+        learner_id: str = Query(default="local-learner", min_length=1, max_length=100),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        _ensure_assistant_enabled()
+        service = _tutor_service(app, services)
+        conversations = await service.list_conversations(
+            course_id=course_id,
+            learner_id=learner_id,
+            limit=limit,
+        )
+        return _ok(
+            [item.model_dump(mode="json") for item in conversations]
+        )
+
+    @app.get(
+        "/api/courses/{course_id}/assistant/conversations/{conversation_id}"
+    )
+    async def get_assistant_conversation(
+        course_id: str,
+        conversation_id: str,
+        learner_id: str = Query(default="local-learner", min_length=1, max_length=100),
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        _ensure_assistant_enabled()
+        service = _tutor_service(app, services)
+        conversation = await service.get_conversation(
+            course_id=course_id,
+            learner_id=learner_id,
+            conversation_id=conversation_id,
+        )
+        return _ok(conversation.model_dump(mode="json"))
+
+    @app.delete(
+        "/api/courses/{course_id}/assistant/conversations/{conversation_id}"
+    )
+    async def delete_assistant_conversation(
+        course_id: str,
+        conversation_id: str,
+        learner_id: str = Query(default="local-learner", min_length=1, max_length=100),
+    ) -> JSONResponse:
+        services.courses.get_course(course_id)
+        _ensure_assistant_enabled()
+        service = _tutor_service(app, services)
+        await service.delete_conversation(
+            course_id=course_id,
+            learner_id=learner_id,
+            conversation_id=conversation_id,
+        )
+        return _ok(
+            {"deleted": True, "conversation_id": conversation_id},
+            "Đã xóa hội thoại",
+        )
 
     # ------------------------------------------------------------ concepts
 
@@ -2074,6 +2213,12 @@ def _register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(LearningError)
     async def handle_learning_error(request, exc: LearningError) -> JSONResponse:
         return _error_response(422, "DIAGNOSTIC_ERROR", str(exc))
+
+    @app.exception_handler(TutorError)
+    async def handle_tutor_error(request, exc: TutorError) -> JSONResponse:
+        return _error_response(
+            exc.status_code, exc.code, exc.message, exc.details
+        )
 
     @app.exception_handler(ValueError)
     async def handle_value_error(request, exc: ValueError) -> JSONResponse:
