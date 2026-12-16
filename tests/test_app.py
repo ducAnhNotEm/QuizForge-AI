@@ -292,6 +292,19 @@ def test_upload_rejects_oversized_file():
     assert response.json()["error"]["code"] == "FILE_TOO_LARGE"
 
 
+def test_upload_strips_directory_components_from_file_name():
+    client, _ = make_client()
+    course_id = create_course(client)
+
+    response = upload(client, course_id, name="../../etc/lesson.txt")
+
+    assert response.status_code == 201
+    body = response.json()["data"]
+    assert body["file_name"] == "lesson.txt"
+    assert "/" not in body["file_name"]
+    assert ".." not in body["file_name"]
+
+
 # --------------------------------------------------------------------------- #
 # Concepts
 # --------------------------------------------------------------------------- #
@@ -789,6 +802,7 @@ def make_sqlite_client(path):
         SqliteDatabase,
         SqliteProfileStore,
         SqliteQuestionBank,
+        SqliteSessionStore,
     )
 
     database = SqliteDatabase(path)
@@ -796,7 +810,10 @@ def make_sqlite_client(path):
         courses=SqliteCourseCatalog(database),
         questions=SqliteQuestionBank(database),
         concepts=SqliteConceptCatalog(database),
-        learning=LearningService(profile_store=SqliteProfileStore(database)),
+        learning=LearningService(
+            profile_store=SqliteProfileStore(database),
+            session_store=SqliteSessionStore(database),
+        ),
         parse_document=fake_parse_document,
         index_document=fake_index_document,
         retriever=FakeRetriever([make_chunk()]),
@@ -829,6 +846,52 @@ def test_courses_documents_questions_and_concepts_survive_a_restart(tmp_path):
     )
     assert restarted.get(f"/api/courses/{course_id}/concepts").json()["data"]
     assert restarted.get("/api/health").json()["data"]["storage"].startswith("sqlite:")
+    database.close()
+
+
+def test_diagnostic_session_survives_app_restart(tmp_path):
+    path = tmp_path / "app.db"
+    client, services, database = make_sqlite_client(path)
+    course_id = create_course(client)
+    for index in range(4):
+        services.questions.add(
+            TargetMCQuestion(
+                id=f"q_{index}",
+                course_id=course_id,
+                question=f"Cau hoi so {index} ve noi dung bai hoc?",
+                options=[
+                    {"id": option, "text": f"Dap an {option} cua cau {index}"}
+                    for option in ("A", "B", "C", "D")
+                ],
+                correct_option_id="A",
+                explanation=f"Giai thich dap an dung cho cau so {index}.",
+            )
+        )
+    started = client.post(
+        f"/api/courses/{course_id}/diagnostics",
+        json={"learner_id": "sv-01", "question_count": 4},
+    )
+    assert started.status_code == 201
+    session = started.json()["data"]
+    session_id = session["session_id"]
+    served = session["question"]
+    database.close()
+
+    restarted, _, database = make_sqlite_client(path)
+    loaded = restarted.get(f"/api/diagnostics/{session_id}")
+    assert loaded.status_code == 200
+    assert loaded.json()["data"]["question"]["id"] == served["id"]
+    assert loaded.json()["data"]["progress"]["answered"] == 0
+
+    answered = restarted.post(
+        f"/api/diagnostics/{session_id}/answers",
+        json={
+            "question_id": served["id"],
+            "selected_option_id": served["options"][0]["id"],
+        },
+    )
+    assert answered.status_code == 200
+    assert answered.json()["data"]["progress"]["answered"] == 1
     database.close()
 
 
@@ -866,3 +929,132 @@ def test_retrieval_max_distance_is_configurable(monkeypatch):
     monkeypatch.setenv("QUIZFORGE_RETRIEVAL_MAX_DISTANCE", "-1")
     with pytest.raises(ApiError):
         _retrieval_max_distance()
+
+
+def test_session_ttl_env_is_validated(monkeypatch):
+    from backend.app import DEFAULT_SESSION_TTL_DAYS, _session_ttl_days
+
+    monkeypatch.delenv("QUIZFORGE_SESSION_TTL_DAYS", raising=False)
+    assert _session_ttl_days() == DEFAULT_SESSION_TTL_DAYS
+
+    monkeypatch.setenv("QUIZFORGE_SESSION_TTL_DAYS", "3.5")
+    assert _session_ttl_days() == 3.5
+
+    monkeypatch.setenv("QUIZFORGE_SESSION_TTL_DAYS", "not-a-number")
+    assert _session_ttl_days() == DEFAULT_SESSION_TTL_DAYS
+
+    monkeypatch.setenv("QUIZFORGE_SESSION_TTL_DAYS", "-2")
+    assert _session_ttl_days() == DEFAULT_SESSION_TTL_DAYS
+
+
+def test_unexpected_error_returns_json_envelope():
+    class ExplodingRetriever(FakeRetriever):
+        def retrieve(self, **kwargs):
+            raise RuntimeError("boom")
+
+    services = AppServices(
+        courses=CourseCatalog(),
+        questions=InMemoryQuestionBank(),
+        retriever=ExplodingRetriever([make_chunk()]),
+        llm_client=FakeLLM(llm_output(question_payload())),
+    )
+    client = TestClient(create_app(services), raise_server_exceptions=False)
+    course_id = create_course(client)
+
+    response = client.get(
+        f"/api/courses/{course_id}/search", params={"q": "tìm kiếm"}
+    )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["success"] is False
+    assert body["error"]["code"] == "INTERNAL_ERROR"
+    assert body["error"]["message"]
+
+
+def test_resource_lock_is_scoped_per_course_and_bucket():
+    import asyncio
+
+    from fastapi import FastAPI
+
+    from backend.app import _resource_lock
+
+    app = FastAPI()
+
+    async def scenario():
+        first = _resource_lock(app, "upload_locks", "course-a")
+        same = _resource_lock(app, "upload_locks", "course-a")
+        other_course = _resource_lock(app, "upload_locks", "course-b")
+        other_bucket = _resource_lock(app, "exam_locks", "course-a")
+        assert first is same
+        assert first is not other_course
+        assert first is not other_bucket
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_duplicate_uploads_are_serialized_and_one_is_rejected():
+    import asyncio
+    import threading
+    import time
+
+    import httpx
+
+    active = 0
+    max_active = 0
+    counter_lock = threading.Lock()
+
+    def slow_parse(path):
+        nonlocal active, max_active
+        with counter_lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.05)
+            return fake_parse_document(path)
+        finally:
+            with counter_lock:
+                active -= 1
+
+    services = AppServices(
+        courses=CourseCatalog(),
+        questions=InMemoryQuestionBank(),
+        parse_document=slow_parse,
+        index_document=fake_index_document,
+        retriever=FakeRetriever([make_chunk()]),
+        llm_client=FakeLLM(llm_output(question_payload())),
+        max_upload_bytes=1024,
+    )
+    app = create_app(services)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as async_client:
+            created = await async_client.post(
+                "/api/courses", json={"name": "Môn đồng thời", "description": ""}
+            )
+            course_id = created.json()["data"]["id"]
+            return await asyncio.gather(
+                async_client.post(
+                    f"/api/courses/{course_id}/documents",
+                    files={"file": ("first.txt", b"same-content", "text/plain")},
+                ),
+                async_client.post(
+                    f"/api/courses/{course_id}/documents",
+                    files={"file": ("second.txt", b"same-content", "text/plain")},
+                ),
+            )
+
+    responses = asyncio.run(scenario())
+    assert sorted(response.status_code for response in responses) == [201, 409]
+    rejected = next(response for response in responses if response.status_code == 409)
+    assert rejected.json()["error"]["code"] == "DUPLICATE_DOCUMENT"
+    assert max_active == 1
+
+
+def test_exam_question_cap_is_shared_between_blueprint_and_learning():
+    from backend import exam_plan, learning
+
+    assert learning.MAX_EXAM_QUESTIONS == exam_plan.MAX_EXAM_QUESTIONS

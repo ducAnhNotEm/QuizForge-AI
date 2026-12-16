@@ -31,15 +31,17 @@ Design choices (kept intentionally small for an MVP):
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import re
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Protocol, Sequence
 
+from backend.exam_plan import MAX_EXAM_QUESTIONS
 from backend.schemas import (
     BloomGate,
     BloomLevel,
@@ -68,8 +70,8 @@ DEFAULT_DIAGNOSTIC_QUESTIONS = 8
 MAX_DIAGNOSTIC_QUESTIONS = 12
 # A full-coverage exam is intentionally longer than the old 8-question probe:
 # it samples every indexed chunk once (up to the cap) so the result reflects the
-# whole document instead of a small medium-difficulty slice.
-MAX_EXAM_QUESTIONS = 60
+# whole document instead of a small medium-difficulty slice. The cap is owned
+# by ``backend.exam_plan`` so the blueprint and session service cannot drift.
 # A tier needs more than one answer before it can describe the learner. A single
 # lucky "create" answer must not outrank a tier with real evidence.
 MIN_COGNITIVE_TIER_ATTEMPTS = 2
@@ -121,6 +123,15 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
@@ -151,6 +162,32 @@ class ProfileStore(Protocol):
         self, course_id: str, learner_id: str, payload: dict[str, Any]
     ) -> None:
         """Insert or replace one learner profile."""
+
+
+class SessionStore(Protocol):
+    """Persistence interface for in-progress and completed diagnostic sessions."""
+
+    def load(self, session_id: str) -> Optional[dict[str, Any]]:
+        """Return a JSON payload for a non-expired session, or ``None``."""
+
+    def save(
+        self,
+        session_id: str,
+        *,
+        course_id: str,
+        learner_id: str,
+        status: str,
+        payload: dict[str, Any],
+        updated_at: datetime,
+        expires_at: Optional[datetime] = None,
+    ) -> None:
+        """Insert or replace one session."""
+
+    def delete(self, session_id: str) -> None:
+        """Remove one session if it exists."""
+
+    def cleanup_expired(self, *, now: Optional[datetime] = None) -> int:
+        """Delete expired sessions and return how many rows were removed."""
 
 
 def _profile_payload(state: "_ProfileState") -> dict[str, Any]:
@@ -399,8 +436,122 @@ class _SessionState:
     bloom_correct: dict[BloomLevel, int] = field(default_factory=dict)
     started_at: datetime = field(default_factory=_utcnow)
     completed_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
     feedback: Optional[DiagnosticFeedback] = None
     result: Optional[DiagnosticResult] = None
+
+
+def _session_pool_payload(item: _PoolQuestion) -> dict[str, Any]:
+    return {
+        "question": item.question.model_dump(mode="json"),
+        "topic_id": item.topic_id,
+        "topic_name": item.topic_name,
+    }
+
+
+def _session_pool_from_payload(raw: Any) -> _PoolQuestion:
+    data = raw if isinstance(raw, dict) else {}
+    question = TargetMCQuestion.model_validate(data.get("question"))
+    return _PoolQuestion(
+        question=question,
+        topic_id=str(data.get("topic_id") or ""),
+        topic_name=str(data.get("topic_name") or "Chủ đề chung"),
+    )
+
+
+def _session_payload(state: _SessionState) -> dict[str, Any]:
+    return {
+        "session_id": state.session_id,
+        "course_id": state.course_id,
+        "learner_id": state.learner_id,
+        "pool": [_session_pool_payload(item) for item in state.pool],
+        "total_planned": state.total_planned,
+        "min_questions": state.min_questions,
+        "ability": state.ability,
+        "strategy": state.strategy,
+        "answered": state.answered,
+        "correct": state.correct,
+        "served": sorted(state.served),
+        "current_id": state.current.question.id if state.current is not None else None,
+        "topic_answers": dict(state.topic_answers),
+        "bloom_answers": {
+            level.value: count for level, count in state.bloom_answers.items()
+        },
+        "bloom_correct": {
+            level.value: count for level, count in state.bloom_correct.items()
+        },
+        "started_at": state.started_at.isoformat(),
+        "completed_at": (
+            state.completed_at.isoformat() if state.completed_at is not None else None
+        ),
+        "expires_at": (
+            state.expires_at.isoformat() if state.expires_at is not None else None
+        ),
+        "feedback": (
+            state.feedback.model_dump(mode="json")
+            if state.feedback is not None
+            else None
+        ),
+        "result": (
+            state.result.model_dump(mode="json") if state.result is not None else None
+        ),
+    }
+
+
+def _session_from_payload(payload: dict[str, Any]) -> _SessionState:
+    pool = [_session_pool_from_payload(item) for item in payload.get("pool") or []]
+    by_id = {item.question.id: item for item in pool}
+    current_id = str(payload.get("current_id") or "")
+    current = by_id.get(current_id) if current_id else None
+
+    bloom_answers: dict[BloomLevel, int] = {}
+    for raw_level, raw_count in (payload.get("bloom_answers") or {}).items():
+        try:
+            bloom_answers[BloomLevel(str(raw_level))] = int(raw_count)
+        except ValueError:
+            continue
+    bloom_correct: dict[BloomLevel, int] = {}
+    for raw_level, raw_count in (payload.get("bloom_correct") or {}).items():
+        try:
+            bloom_correct[BloomLevel(str(raw_level))] = int(raw_count)
+        except ValueError:
+            continue
+
+    feedback = (
+        DiagnosticFeedback.model_validate(payload["feedback"])
+        if payload.get("feedback")
+        else None
+    )
+    result = (
+        DiagnosticResult.model_validate(payload["result"])
+        if payload.get("result")
+        else None
+    )
+    return _SessionState(
+        session_id=str(payload["session_id"]),
+        course_id=str(payload["course_id"]),
+        learner_id=str(payload["learner_id"]),
+        pool=pool,
+        total_planned=int(payload.get("total_planned") or len(pool)),
+        min_questions=int(payload.get("min_questions") or 0),
+        ability=float(payload.get("ability", 0.5)),
+        strategy=str(payload.get("strategy") or ADAPTIVE_STRATEGY),
+        answered=int(payload.get("answered") or 0),
+        correct=int(payload.get("correct") or 0),
+        served={str(item) for item in payload.get("served") or []},
+        current=current,
+        topic_answers={
+            str(key): int(value)
+            for key, value in (payload.get("topic_answers") or {}).items()
+        },
+        bloom_answers=bloom_answers,
+        bloom_correct=bloom_correct,
+        started_at=_parse_iso_datetime(payload.get("started_at")) or _utcnow(),
+        completed_at=_parse_iso_datetime(payload.get("completed_at")),
+        expires_at=_parse_iso_datetime(payload.get("expires_at")),
+        feedback=feedback,
+        result=result,
+    )
 
 
 @dataclass(frozen=True)
@@ -425,8 +576,8 @@ class ExamAccess:
 class LearningService:
     """Thread-safe diagnostic sessions and learner profiles.
 
-    Sessions stay in memory (they are short-lived), while profiles can be
-    backed by a :class:`ProfileStore` so mastery survives a server restart.
+    Sessions can be backed by a :class:`SessionStore` so an in-progress
+    diagnostic survives a restart; profiles use a :class:`ProfileStore`.
     """
 
     def __init__(
@@ -434,12 +585,16 @@ class LearningService:
         *,
         concept_name_resolver: Optional[ConceptNameResolver] = None,
         profile_store: Optional[ProfileStore] = None,
+        session_store: Optional[SessionStore] = None,
+        session_ttl_days: float = 7.0,
     ) -> None:
         self._lock = threading.RLock()
         self._sessions: dict[str, _SessionState] = {}
         self._profiles: dict[tuple[str, str], _ProfileState] = {}
         self.concept_name_resolver = concept_name_resolver
         self.profile_store = profile_store
+        self.session_store = session_store
+        self.session_ttl_days = max(0.0, float(session_ttl_days))
 
     def _topic_label(self, topic_id: str, fallback: str) -> str:
         """Prefer the live concept name over a name snapshotted earlier."""
@@ -528,7 +683,13 @@ class LearningService:
                 raise DiagnosticNotReadyError(0, MIN_DIAGNOSTIC_POOL)
             session.current = first
             session.served.add(first.question.id)
+            session.expires_at = _utcnow() + timedelta(days=self.session_ttl_days)
             self._sessions[session.session_id] = session
+            try:
+                self._save_session(session)
+            except Exception:
+                self._sessions.pop(session.session_id, None)
+                raise
             return self._to_session(session)
 
     def answer(
@@ -540,7 +701,7 @@ class LearningService:
     ) -> DiagnosticSession:
         """Grade one answer, update mastery, and serve the next question."""
         with self._lock:
-            session = self._sessions.get(session_id)
+            session = self._get_or_load_session(session_id)
             if session is None:
                 raise DiagnosticNotFoundError(
                     f"diagnostic session {session_id!r} was not found"
@@ -557,87 +718,111 @@ class LearningService:
                     f"({served_id!r})"
                 )
 
-            correct_option = current.question.correct_option_id
-            is_correct = selected_option_id == correct_option
-            now = _utcnow()
-
-            session.answered += 1
-            if is_correct:
-                session.correct += 1
-            session.topic_answers[current.topic_id] = (
-                session.topic_answers.get(current.topic_id, 0) + 1
-            )
-            session.bloom_answers[current.question.bloom_level] = (
-                session.bloom_answers.get(current.question.bloom_level, 0) + 1
-            )
-            if is_correct:
-                session.bloom_correct[current.question.bloom_level] = (
-                    session.bloom_correct.get(current.question.bloom_level, 0) + 1
-                )
-            session.ability = self._updated_ability(
-                session.ability, current.question.difficulty, is_correct
-            )
-
             profile = self._ensure_profile(session.course_id, session.learner_id)
-            self._apply_answer(
-                profile,
-                current,
-                is_correct=is_correct,
-                answered_at=now,
-                ability=session.ability,
-            )
+            session_snapshot = copy.deepcopy(session)
+            profile_snapshot = copy.deepcopy(profile)
+            try:
+                correct_option = current.question.correct_option_id
+                is_correct = selected_option_id == correct_option
+                now = _utcnow()
 
-            session.feedback = DiagnosticFeedback(
-                question_id=current.question.id,
-                is_correct=is_correct,
-                selected_option_id=selected_option_id,
-                correct_option_id=correct_option,
-                correct_option_text=next(
-                    option.text
-                    for option in current.question.options
-                    if option.id == correct_option
-                ),
-                selected_option_text=(
-                    next(
-                        (
-                            option.text
-                            for option in current.question.options
-                            if option.id == selected_option_id
-                        ),
-                        None,
+                session.answered += 1
+                if is_correct:
+                    session.correct += 1
+                session.topic_answers[current.topic_id] = (
+                    session.topic_answers.get(current.topic_id, 0) + 1
+                )
+                session.bloom_answers[current.question.bloom_level] = (
+                    session.bloom_answers.get(current.question.bloom_level, 0) + 1
+                )
+                if is_correct:
+                    session.bloom_correct[current.question.bloom_level] = (
+                        session.bloom_correct.get(current.question.bloom_level, 0) + 1
                     )
-                    if selected_option_id is not None
-                    else None
-                ),
-                explanation=current.question.explanation,
-                evidence_quote=current.question.evidence_quote,
-                difficulty=current.question.difficulty,
-                bloom_level=current.question.bloom_level,
-                topic_id=current.topic_id,
-                topic_name=current.topic_name,
-            )
+                session.ability = self._updated_ability(
+                    session.ability, current.question.difficulty, is_correct
+                )
 
-            next_question: Optional[_PoolQuestion] = None
-            if session.answered < session.total_planned:
-                next_question = self._select_next(session)
+                self._apply_answer(
+                    profile,
+                    current,
+                    is_correct=is_correct,
+                    answered_at=now,
+                    ability=session.ability,
+                )
 
-            if next_question is None:
-                self._complete(session, profile, now)
-            else:
-                session.current = next_question
-                session.served.add(next_question.question.id)
+                session.feedback = DiagnosticFeedback(
+                    question_id=current.question.id,
+                    is_correct=is_correct,
+                    selected_option_id=selected_option_id,
+                    correct_option_id=correct_option,
+                    correct_option_text=next(
+                        option.text
+                        for option in current.question.options
+                        if option.id == correct_option
+                    ),
+                    selected_option_text=(
+                        next(
+                            (
+                                option.text
+                                for option in current.question.options
+                                if option.id == selected_option_id
+                            ),
+                            None,
+                        )
+                        if selected_option_id is not None
+                        else None
+                    ),
+                    explanation=current.question.explanation,
+                    evidence_quote=current.question.evidence_quote,
+                    difficulty=current.question.difficulty,
+                    bloom_level=current.question.bloom_level,
+                    topic_id=current.topic_id,
+                    topic_name=current.topic_name,
+                )
+
+                next_question: Optional[_PoolQuestion] = None
+                if session.answered < session.total_planned:
+                    next_question = self._select_next(session)
+
+                if next_question is None:
+                    self._complete(session, profile, now)
+                else:
+                    session.current = next_question
+                    session.served.add(next_question.question.id)
+
+                self._save_session(session)
+            except Exception:
+                self._sessions[session_id] = session_snapshot
+                self._profiles[(session.course_id, session.learner_id)] = profile_snapshot
+                raise
 
             self._save_profile(profile)
             return self._to_session(session)
 
     def get_session(self, session_id: str) -> DiagnosticSession:
         with self._lock:
-            session = self._sessions.get(session_id)
+            session = self._get_or_load_session(session_id)
             if session is None:
                 raise DiagnosticNotFoundError(
                     f"diagnostic session {session_id!r} was not found"
                 )
             return self._to_session(session, include_feedback=False)
+
+    def cleanup_expired_sessions(self) -> int:
+        """Drop expired sessions from memory and the backing store."""
+        with self._lock:
+            now = _utcnow()
+            expired_ids = [
+                session_id
+                for session_id, state in self._sessions.items()
+                if state.expires_at is not None and state.expires_at <= now
+            ]
+            for session_id in expired_ids:
+                self._sessions.pop(session_id, None)
+            if self.session_store is None:
+                return len(expired_ids)
+            return int(self.session_store.cleanup_expired(now=now))
 
     def profile(
         self,
@@ -823,6 +1008,57 @@ class LearningService:
                 state.learner_id,
                 exc_info=True,
             )
+
+    def _save_session(self, state: _SessionState) -> None:
+        """Persist the session; callers roll back in-memory state on failure."""
+        if self.session_store is None:
+            return
+        updated_at = state.completed_at or _utcnow()
+        self.session_store.save(
+            state.session_id,
+            course_id=state.course_id,
+            learner_id=state.learner_id,
+            status="completed" if state.completed_at is not None else "in_progress",
+            payload=_session_payload(state),
+            updated_at=updated_at,
+            expires_at=state.expires_at,
+        )
+
+    def _delete_stored_session(self, session_id: str) -> None:
+        if self.session_store is None:
+            return
+        try:
+            self.session_store.delete(session_id)
+        except Exception:  # pragma: no cover - depends on the backing store
+            logger.warning(
+                "could not delete expired session %s", session_id, exc_info=True
+            )
+
+    def _get_or_load_session(self, session_id: str) -> Optional[_SessionState]:
+        state = self._sessions.get(session_id)
+        if state is not None:
+            if state.expires_at is not None and state.expires_at <= _utcnow():
+                self._sessions.pop(session_id, None)
+                self._delete_stored_session(session_id)
+                return None
+            return state
+        if self.session_store is None:
+            return None
+        payload = self.session_store.load(session_id)
+        if payload is None:
+            return None
+        try:
+            state = _session_from_payload(payload)
+        except Exception:
+            logger.warning(
+                "could not decode stored session %s", session_id, exc_info=True
+            )
+            return None
+        if state.expires_at is not None and state.expires_at <= _utcnow():
+            self._delete_stored_session(session_id)
+            return None
+        self._sessions[session_id] = state
+        return state
 
     def _apply_answer(
         self,

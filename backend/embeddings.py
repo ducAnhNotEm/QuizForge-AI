@@ -7,9 +7,11 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol, Sequence
+from typing import Any, Optional, Protocol, Sequence
 
 import httpx
+
+from backend.redaction import redact_secrets
 
 
 class EmbeddingError(RuntimeError):
@@ -211,21 +213,25 @@ class OllamaEmbeddingProvider:
                     vectors.extend(batch_vectors)
         except httpx.HTTPStatusError as exc:
             # The body usually says *why* (unknown model, input longer than the
-            # context window with truncate=False, ...). Surface it.
-            body = exc.response.text.strip()[:_ERROR_BODY_LIMIT]
+            # context window with truncate=False, ...). Surface it, redacted.
+            body = redact_secrets(
+                exc.response.text.strip()[:_ERROR_BODY_LIMIT]
+            )
             raise EmbeddingError(
                 f"Ollama model '{self.model}' returned HTTP "
-                f"{exc.response.status_code}: {body or exc}"
+                f"{exc.response.status_code}: {body or redact_secrets(exc)}"
             ) from exc
         except httpx.HTTPError as exc:
             raise EmbeddingError(
-                f"Could not create embeddings with Ollama model '{self.model}': {exc}"
+                f"Could not create embeddings with Ollama model '{self.model}': "
+                f"{redact_secrets(exc)}"
             ) from exc
         except ValueError as exc:
             # Includes a non-JSON HTTP body from an unavailable/incompatible
             # Ollama server.
             raise EmbeddingError(
-                f"Ollama returned an invalid response for model '{self.model}': {exc}"
+                f"Ollama returned an invalid response for model '{self.model}': "
+                f"{redact_secrets(exc)}"
             ) from exc
 
         return vectors
@@ -335,7 +341,9 @@ class GeminiEmbeddingProvider:
                 try:
                     data = self._post_json(client, url, body)
                 except Exception as exc:
-                    raise EmbeddingError(f"Gemini embedding failed: {exc}") from exc
+                    raise EmbeddingError(
+                        f"Gemini embedding failed: {redact_secrets(exc)}"
+                    ) from exc
 
                 raw = data.get("embeddings") or []
                 for item in raw:
@@ -355,7 +363,9 @@ class GeminiEmbeddingProvider:
             try:
                 data = self._post_json(client, url, body)
             except Exception as exc:
-                raise EmbeddingError(f"Gemini query embedding failed: {exc}") from exc
+                raise EmbeddingError(
+                    f"Gemini query embedding failed: {redact_secrets(exc)}"
+                ) from exc
 
             vec = data.get("embedding", {}).get("values")
             if not vec:
@@ -485,18 +495,20 @@ class OpenAIEmbeddingProvider:
                 except httpx.HTTPStatusError as exc:
                     # Surface the provider's explanation (unknown model, input
                     # too long, quota, ...) instead of only "400 Bad Request".
-                    details = (exc.response.text or "").strip()[: _ERROR_BODY_LIMIT]
+                    details = redact_secrets(
+                        (exc.response.text or "").strip()[:_ERROR_BODY_LIMIT]
+                    )
                     message = (
                         f"HTTP {exc.response.status_code}: {details}"
                         if details
-                        else str(exc)
+                        else redact_secrets(exc)
                     )
                     raise EmbeddingError(
                         f"OpenAI-compatible embedding failed: {message}"
                     ) from exc
                 except Exception as exc:
                     raise EmbeddingError(
-                        f"OpenAI-compatible embedding failed: {exc}"
+                        f"OpenAI-compatible embedding failed: {redact_secrets(exc)}"
                     ) from exc
 
                 raw = data.get("data") or []

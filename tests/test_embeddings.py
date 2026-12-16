@@ -139,6 +139,27 @@ def test_gemini_gives_up_after_max_retries():
     assert len(calls) == 3
 
 
+def test_gemini_error_redacts_api_key_from_request_url(monkeypatch):
+    secret = "gemini-secret-key-1234567890"
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+
+    def handler(request):
+        return httpx.Response(400, text="bad request")
+
+    provider = GeminiEmbeddingProvider(
+        transport=httpx.MockTransport(handler),
+        backoff_base_seconds=0.0,
+        max_retries=0,
+    )
+
+    with pytest.raises(EmbeddingError) as excinfo:
+        provider.embed_documents(["x"])
+
+    message = str(excinfo.value)
+    assert secret not in message
+    assert "[REDACTED]" in message
+
+
 def test_gemini_does_not_retry_client_errors():
     calls = []
 

@@ -10,7 +10,6 @@ from backend.llm_client import (
     LLMClient,
     LLMConfigurationError,
     LLMInputTooLargeError,
-    LLMProviderError,
     LLMRateLimitError,
     LLMSettings,
     LLMTransientError,

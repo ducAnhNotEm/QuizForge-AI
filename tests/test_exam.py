@@ -1,5 +1,6 @@
 """Full-coverage exam API tests (no network, no Chroma)."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -313,6 +314,7 @@ def test_second_exam_reuses_bank_questions_when_generation_yields_nothing():
     first = client.post(f"/api/courses/{course_id}/exams", json={})
     assert first.status_code == 201
     assert first.json()["data"]["coverage"]["questions_generated"] == 12
+    calls_after_first_exam = llm.calls
 
     llm.fail_all = True
     second = client.post(f"/api/courses/{course_id}/exams", json={})
@@ -326,6 +328,30 @@ def test_second_exam_reuses_bank_questions_when_generation_yields_nothing():
         second.json()["data"]["session"]["progress"]["total_planned"] == 12
     )
     assert len(services.questions.list(course_id)) == 12
+    # A fully populated bank answers the same blueprint without any LLM call.
+    assert llm.calls == calls_after_first_exam
+
+
+def test_exam_reuses_bank_slots_before_calling_the_model():
+    llm = ExamLLM()
+    client, services = make_client(llm)
+    course_id = create_course_with_document(client)
+
+    first = client.post(f"/api/courses/{course_id}/exams", json={})
+    assert first.status_code == 201
+    calls_after_first_exam = llm.calls
+
+    # Abandon the first attempt (session stays incomplete, so the second exam
+    # is still a placement exam with the same blueprint).
+    second = client.post(f"/api/courses/{course_id}/exams", json={})
+    assert second.status_code == 201
+    coverage = second.json()["data"]["coverage"]
+    assert coverage["questions_reused"] == 12
+    assert coverage["questions_generated"] == 0
+    assert llm.calls == calls_after_first_exam
+    assert (
+        second.json()["data"]["session"]["progress"]["total_planned"] == 12
+    )
 
 
 def test_gated_exam_fills_a_short_plan_from_the_bank_without_locked_tiers():
@@ -349,18 +375,16 @@ def test_gated_exam_fills_a_short_plan_from_the_bank_without_locked_tiers():
         session = response.json()["data"]
     assert session["result"]["bloom_gate"]["unlocked_level"] == "apply"
 
-    # The main batch produces 7/10; coverage-only reuse repairs two chunks.
-    # The tenth slot has no uncovered chunk left, so the old code returned a
-    # 9-question exam and failed the whole request even though the bank had more
-    # allowed-tier questions to fill it.
+    # The bank fills the three planned slots whose (chunk, tier) match exactly
+    # before the model is called; the main batch generates the other seven.
     llm.return_counts[2] = 7
     second = client.post(f"/api/courses/{course_id}/exams", json={})
     assert second.status_code == 201
     data = second.json()["data"]
     coverage = data["coverage"]
     assert coverage["questions_planned"] == 10
-    assert coverage["questions_generated"] == 9
-    assert coverage["questions_reused"] == 1
+    assert coverage["questions_generated"] == 7
+    assert coverage["questions_reused"] == 3
     assert coverage["questions_total"] == 10
 
     served = set()
@@ -558,3 +582,59 @@ def test_failed_exam_keeps_questions_generated_before_the_error():
     assert error["details"]["stored"] == 5
     assert error["details"]["minimum"] == 10
     assert len(services.questions.list(course_id)) == 5
+
+
+class SlowExamLLM(ExamLLM):
+    def __init__(self):
+        super().__init__()
+        self.active = 0
+        self.max_active = 0
+
+    async def generate(self, payload):
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0.02)
+            return await super().generate(payload)
+        finally:
+            self.active -= 1
+
+
+def test_concurrent_exam_requests_are_serialized_per_course():
+    import httpx
+
+    llm = SlowExamLLM()
+    services = AppServices(
+        courses=CourseCatalog(),
+        questions=InMemoryQuestionBank(),
+        parse_document=fake_parse_document,
+        index_document=fake_index_document,
+        retriever=BoomRetriever(CHUNKS),
+        llm_client=llm,
+    )
+    app = create_app(services)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            created = await client.post(
+                "/api/courses", json={"name": "Cấu trúc dữ liệu", "description": ""}
+            )
+            course_id = created.json()["data"]["id"]
+            uploaded = await client.post(
+                f"/api/courses/{course_id}/documents",
+                files={"file": ("lesson.txt", b"noi dung", "text/plain")},
+            )
+            assert uploaded.status_code == 201
+            return await asyncio.gather(
+                client.post(f"/api/courses/{course_id}/exams", json={}),
+                client.post(f"/api/courses/{course_id}/exams", json={}),
+            )
+
+    responses = asyncio.run(scenario())
+    assert [response.status_code for response in responses] == [201, 201]
+    assert llm.max_active == 1
+    second_coverage = responses[1].json()["data"]["coverage"]
+    assert second_coverage["questions_reused"] == 12

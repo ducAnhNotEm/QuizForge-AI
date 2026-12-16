@@ -111,7 +111,9 @@ def test_diagnostic_reports_not_ready_when_bank_is_too_small():
     assert response.status_code == 422
     body = response.json()
     assert body["error"]["code"] == "DIAGNOSTIC_NOT_READY"
-    assert body["error"]["details"] == {"available": 3, "required": 4}
+    assert body["error"]["details"]["available"] == 3
+    assert body["error"]["details"]["required"] == 4
+    assert body["error"]["details"]["request_id"]
 
 
 def test_rejected_questions_are_not_counted_as_usable():

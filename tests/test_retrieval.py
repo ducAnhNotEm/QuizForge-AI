@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from backend.retrieval import CourseRetriever, RetrievalError
+from backend.retrieval import (
+    CourseRetriever,
+    RetrievalError,
+    keyword_overlap_score,
+    retrieve_context,
+    weighted_rerank,
+)
+from backend.schemas import RetrievedChunk
 from backend.vector_store import ChromaVectorStore
 
 
@@ -349,9 +356,6 @@ def test_vector_store_query_delegates_course_filter_and_options() -> None:
 # Tests for retrieve_context (Context expansion & min_score filtering)
 # ==============================================================================
 
-from backend.retrieval import retrieve_context
-from backend.schemas import RetrievedChunk
-
 
 def _rc(i, score=None, doc="d1"):
     return RetrievedChunk(
@@ -481,8 +485,6 @@ def test_model_mismatch_and_empty_query():
 # ==============================================================================
 # Hybrid weighted rerank (ported from Dify's weight rerank, alignment kept)
 # ==============================================================================
-
-from backend.retrieval import keyword_overlap_score, weighted_rerank
 
 
 def test_keyword_overlap_score_matches_whole_terms_case_insensitively():

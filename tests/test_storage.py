@@ -1,5 +1,9 @@
 """SQLite repositories: persistence, uniqueness rules and review semantics."""
 
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from backend.catalog import (
@@ -8,7 +12,12 @@ from backend.catalog import (
     DuplicateDocumentError,
 )
 from backend.concepts import ConceptConflictError
-from backend.learning import LINEAR_STRATEGY, LearningService
+from backend.learning import (
+    LINEAR_STRATEGY,
+    DiagnosticCompletedError,
+    DiagnosticNotFoundError,
+    LearningService,
+)
 from backend.question_bank import (
     DuplicateQuestionError,
     QuestionNotEditableError,
@@ -26,6 +35,7 @@ from backend.storage import (
     SqliteDatabase,
     SqliteProfileStore,
     SqliteQuestionBank,
+    SqliteSessionStore,
 )
 
 SHA = "ab" * 32
@@ -341,4 +351,224 @@ def test_learner_profile_persists_the_unlocked_bloom_level(tmp_path):
 
     assert profile.bloom_gate.unlocked_level == BloomLevel.ANALYZE
     assert profile.bloom_gate.next_level == BloomLevel.EVALUATE
+    db.close()
+
+
+def test_database_backs_up_old_schema_and_records_version(tmp_path):
+    path = tmp_path / "quizforge.db"
+    old = sqlite3.connect(path)
+    old.executescript(
+        "CREATE TABLE courses (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
+        "payload TEXT NOT NULL);"
+        "INSERT INTO courses VALUES ('c1', '2025-01-01T00:00:00+00:00', '{}');"
+    )
+    old.commit()
+    old.close()
+
+    db = SqliteDatabase(path)
+    try:
+        assert db.schema_version == 1
+        backups = list(tmp_path.glob("quizforge.db.bak-*"))
+        assert len(backups) == 1
+        backup = sqlite3.connect(backups[0])
+        try:
+            tables = {
+                row[0]
+                for row in backup.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            assert "courses" in tables
+            assert "schema_version" not in tables
+        finally:
+            backup.close()
+    finally:
+        db.close()
+
+    reopened = SqliteDatabase(path)
+    try:
+        assert reopened.schema_version == 1
+    finally:
+        reopened.close()
+    assert len(list(tmp_path.glob("quizforge.db.bak-*"))) == 1
+
+
+def test_diagnostic_session_survives_restart_and_rejects_replay(tmp_path):
+    path = tmp_path / "quizforge.db"
+    course_id = "course_1"
+    questions = [make_question(f"q_{index}", course_id) for index in range(4)]
+
+    db = SqliteDatabase(path)
+    service = LearningService(
+        profile_store=SqliteProfileStore(db),
+        session_store=SqliteSessionStore(db),
+    )
+    session = service.start_diagnostic(
+        course_id=course_id,
+        learner_id="sv-01",
+        questions=questions,
+        question_count=4,
+    )
+    first_question = session.question.id
+    answered = service.answer(
+        session_id=session.session_id,
+        question_id=first_question,
+        selected_option_id=session.question.options[0].id,
+    )
+    second_question = answered.question.id
+    db.close()
+
+    db = SqliteDatabase(path)
+    restarted = LearningService(
+        profile_store=SqliteProfileStore(db),
+        session_store=SqliteSessionStore(db),
+    )
+    resumed = restarted.get_session(session.session_id)
+    assert resumed.status == "in_progress"
+    assert resumed.progress.answered == 1
+    assert resumed.question is not None
+    assert resumed.question.id == second_question
+
+    while resumed.status == "in_progress":
+        resumed = restarted.answer(
+            session_id=resumed.session_id,
+            question_id=resumed.question.id,
+            selected_option_id=resumed.question.options[0].id,
+        )
+    assert resumed.result is not None
+    with pytest.raises(DiagnosticCompletedError):
+        restarted.answer(
+            session_id=resumed.session_id,
+            question_id=second_question,
+            selected_option_id="A",
+        )
+    db.close()
+
+
+def test_expired_sessions_are_removed_from_store_and_service(tmp_path):
+    path = tmp_path / "quizforge.db"
+    db = SqliteDatabase(path)
+    store = SqliteSessionStore(db)
+    past = datetime.now(timezone.utc) - timedelta(minutes=1)
+    store.save(
+        "diag_expired",
+        course_id="course_1",
+        learner_id="sv-01",
+        status="in_progress",
+        payload={"session_id": "diag_expired"},
+        updated_at=past,
+        expires_at=past,
+    )
+    assert store.load("diag_expired") is None
+    assert store.cleanup_expired() == 1
+
+    questions = [make_question(f"q_{index}", "course_1") for index in range(4)]
+    service = LearningService(session_store=store, session_ttl_days=0)
+    session = service.start_diagnostic(
+        course_id="course_1",
+        learner_id="sv-01",
+        questions=questions,
+        question_count=4,
+    )
+    assert store.load(session.session_id) is None
+    assert service.cleanup_expired_sessions() == 1
+    with pytest.raises(DiagnosticNotFoundError):
+        service.get_session(session.session_id)
+    db.close()
+
+
+def test_failed_session_save_rolls_back_in_memory_answer(tmp_path):
+    db = SqliteDatabase(tmp_path / "quizforge.db")
+    store = SqliteSessionStore(db)
+    service = LearningService(
+        profile_store=SqliteProfileStore(db),
+        session_store=store,
+    )
+    questions = [make_question(f"q_{index}", "course_1") for index in range(4)]
+    session = service.start_diagnostic(
+        course_id="course_1",
+        learner_id="sv-01",
+        questions=questions,
+        question_count=4,
+    )
+    served_id = session.question.id
+    original_save = store.save
+
+    def fail_save(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    store.save = fail_save
+    with pytest.raises(RuntimeError, match="disk full"):
+        service.answer(
+            session_id=session.session_id,
+            question_id=served_id,
+            selected_option_id=session.question.options[0].id,
+        )
+    store.save = original_save
+
+    restored = service.get_session(session.session_id)
+    assert restored.progress.answered == 0
+    assert restored.question is not None
+    assert restored.question.id == served_id
+    profile = service.profile(
+        course_id="course_1", learner_id="sv-01", questions=questions
+    )
+    assert profile.answered == 0
+    db.close()
+
+
+def test_concurrent_final_answer_is_applied_once(tmp_path):
+    db = SqliteDatabase(tmp_path / "quizforge.db")
+    service = LearningService(
+        profile_store=SqliteProfileStore(db),
+        session_store=SqliteSessionStore(db),
+    )
+    questions = [make_question(f"q_{index}", "course_1") for index in range(4)]
+    session = service.start_diagnostic(
+        course_id="course_1",
+        learner_id="sv-01",
+        questions=questions,
+        question_count=4,
+        strategy=LINEAR_STRATEGY,
+        question_ids=[question.id for question in questions],
+    )
+    while session.progress.answered < 3:
+        session = service.answer(
+            session_id=session.session_id,
+            question_id=session.question.id,
+            selected_option_id=session.question.options[0].id,
+        )
+    final_question = session.question
+
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+
+    def submit():
+        barrier.wait()
+        try:
+            outcomes.append(
+                service.answer(
+                    session_id=session.session_id,
+                    question_id=final_question.id,
+                    selected_option_id=final_question.options[0].id,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=submit) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    successes = [item for item in outcomes if not isinstance(item, Exception)]
+    errors = [item for item in outcomes if isinstance(item, Exception)]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], DiagnosticCompletedError)
+    profile = service.profile(
+        course_id="course_1", learner_id="sv-01", questions=questions
+    )
+    assert profile.answered == 4
     db.close()

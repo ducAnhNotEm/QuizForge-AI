@@ -21,6 +21,7 @@ export class QuizForgeApiError extends Error {
   code: string;
   details: Record<string, unknown>;
   hint: string;
+  requestId?: string;
 
   constructor(
     status: number,
@@ -33,11 +34,15 @@ export class QuizForgeApiError extends Error {
     this.status = status;
     this.code = code;
     this.details = details;
+    this.requestId =
+      typeof details.request_id === "string" && details.request_id.trim()
+        ? details.request_id.trim()
+        : undefined;
     this.hint = getErrorHint(code, details);
   }
 }
 
-export function getErrorHint(
+function getBaseErrorHint(
   code: string,
   details: Record<string, unknown> = {}
 ): string {
@@ -51,11 +56,11 @@ export function getErrorHint(
     case "DUPLICATE_DOCUMENT":
       return "Tài liệu có mã SHA-256 này đã tồn tại trong học phần.";
     case "COURSE_NOT_FOUND":
-      return "Học phần không còn tồn tại (lưu ý backend MVP lưu danh mục trong RAM).";
+      return "Học phần không còn tồn tại hoặc đã bị xóa. Hãy tải lại danh sách học phần.";
     case "MODEL_NOT_CONFIGURED":
-      return "Kiểm tra biến môi trường QUIZFORGE_LLM_PROVIDER=gemini, QUIZFORGE_LLM_MODEL và GEMINI_API_KEY trước khi khởi động backend.";
+      return "Kiểm tra QUIZFORGE_LLM_PROVIDER (gemini | openai | ollama), QUIZFORGE_LLM_MODEL và API key tương ứng trước khi khởi động backend.";
     case "MODEL_RATE_LIMIT":
-      return "Gemini API đang giới hạn tốc độ (429). Đợi vài giây rồi thử lại hoặc giảm số câu/batch.";
+      return "Nhà cung cấp LLM đang giới hạn tốc độ (429). Đợi vài giây rồi thử lại hoặc giảm số câu/batch.";
     case "MODEL_TIMEOUT":
       return "Yêu cầu gọi LLM bị quá thời gian. Hãy thử lại hoặc giảm số câu hỏi mỗi lượt.";
     case "SCHEMA_VALIDATION_ERROR":
@@ -66,7 +71,7 @@ export function getErrorHint(
     case "EMBEDDING_ERROR": {
       const reason = typeof details.reason === "string" ? details.reason : "";
       if (reason.toLowerCase().includes("ollama") || code === "EMBEDDING_ERROR") {
-        return "Pipeline RAG hiện dùng Ollama cho embedding (mặc định model embeddinggemma tại http://127.0.0.1:11434). Hãy bật Ollama và kéo model embeddinggemma.";
+        return "Không tạo được embedding. Mặc định dùng Ollama (embeddinggemma tại http://127.0.0.1:11434); có thể chọn Gemini/OpenAI qua QUIZFORGE_EMBEDDING_PROVIDER.";
       }
       return "Chưa khởi tạo được embedding provider hoặc ChromaDB ở backend.";
     }
@@ -75,17 +80,48 @@ export function getErrorHint(
     case "DIAGNOSTIC_NOT_READY":
       return "Cần ít nhất 4 câu hỏi trong kho để tạo bài kiểm tra đầu vào. Hãy sinh thêm câu hỏi từ tài liệu trước.";
     case "DIAGNOSTIC_NOT_FOUND":
-      return "Phiên kiểm tra không còn tồn tại (backend MVP lưu phiên trong RAM). Hãy làm lại bài kiểm tra.";
+      return "Phiên kiểm tra không còn tồn tại hoặc đã hết hạn. Hãy làm lại bài kiểm tra.";
     case "DIAGNOSTIC_COMPLETED":
       return "Bài kiểm tra này đã hoàn thành. Hãy bắt đầu một bài kiểm tra mới.";
     case "DIAGNOSTIC_QUESTION_MISMATCH":
       return "Câu trả lời không khớp với câu hỏi đang hiển thị. Tải lại phiên kiểm tra rồi thử lại.";
     case "EXAM_GENERATION_FAILED":
-      return "Đề chưa đủ 10 câu. Những câu đã sinh được lưu lại; bấm tạo đề lần nữa để dùng tiếp, hoặc kiểm tra tài liệu và kết nối LLM.";
+      return "Đề chưa đủ 10 câu. Những câu đã sinh/tái sử dụng được lưu lại; bấm tạo đề lần nữa để dùng tiếp, hoặc kiểm tra tài liệu và kết nối LLM.";
+    case "REQUEST_TIMEOUT":
+      return "Backend phản hồi quá lâu. Kiểm tra kết nối LLM/embedding rồi thử lại.";
+    case "RATE_LIMITED": {
+      const retryAfter =
+        typeof details.retry_after_seconds === "number"
+          ? Math.ceil(details.retry_after_seconds)
+          : 0;
+      return retryAfter > 0
+        ? `Thao tác quá nhanh. Hãy thử lại sau ${retryAfter} giây.`
+        : "Thao tác quá nhanh; vui lòng thử lại sau ít giây.";
+    }
+    case "INTERNAL_ERROR":
+      return "Máy chủ gặp lỗi không mong muốn. Xem log backend rồi thử lại.";
+    case "NETWORK_ERROR":
+      return "Không kết nối được backend FastAPI tại cổng 8000. Hãy kiểm tra backend đã chạy chưa.";
     default:
       return "Vui lòng kiểm tra kết nối backend FastAPI tại cổng 8000.";
   }
 }
+
+export function getErrorHint(
+  code: string,
+  details: Record<string, unknown> = {}
+): string {
+  const hint = getBaseErrorHint(code, details);
+  const requestId =
+    typeof details.request_id === "string" && details.request_id.trim()
+      ? details.request_id.trim()
+      : "";
+  return requestId ? `${hint} Mã yêu cầu: ${requestId}.` : hint;
+}
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
+const GENERATION_TIMEOUT_MS = 10 * 60_000;
 
 export function resolveApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
@@ -98,15 +134,25 @@ export function resolveApiBaseUrl(): string {
 async function requestJson<T>(
   path: string,
   init: RequestInit = {},
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
 ): Promise<T> {
   const baseUrl = resolveApiBaseUrl();
   const url = `${baseUrl}${path}`;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let response: Response;
   try {
-    response = await fetchImpl(url, init);
+    response = await fetchImpl(url, { ...init, signal: controller.signal });
   } catch (err) {
+    if (controller.signal.aborted) {
+      throw new QuizForgeApiError(
+        0,
+        "REQUEST_TIMEOUT",
+        `Không nhận được phản hồi sau ${Math.round(timeoutMs / 1000)} giây.`
+      );
+    }
     throw new QuizForgeApiError(
       0,
       "NETWORK_ERROR",
@@ -114,6 +160,8 @@ async function requestJson<T>(
         ? `Không kết nối được tới backend: ${err.message}`
         : "Không kết nối được tới backend FastAPI."
     );
+  } finally {
+    clearTimeout(timer);
   }
 
   let payload: ApiEnvelope<T> | null = null;
@@ -171,7 +219,8 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
           method: "POST",
           body: formData,
         },
-        fetchImpl
+        fetchImpl,
+        UPLOAD_TIMEOUT_MS
       );
     },
 
@@ -213,9 +262,9 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         },
-        fetchImpl
+        fetchImpl,
+        GENERATION_TIMEOUT_MS
       ),
-
     listQuestions: (courseId: string, status?: QuestionStatus) => {
       const query = status ? `?status=${encodeURIComponent(status)}` : "";
       return requestJson<TargetMCQuestion[]>(
@@ -262,9 +311,9 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         },
-        fetchImpl
+        fetchImpl,
+        GENERATION_TIMEOUT_MS
       ),
-
     getDiagnostic: (sessionId: string) =>
       requestJson<DiagnosticSession>(
         `/api/diagnostics/${encodeURIComponent(sessionId)}`,

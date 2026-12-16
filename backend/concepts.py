@@ -25,7 +25,6 @@ import hashlib
 import re
 import threading
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Sequence
 

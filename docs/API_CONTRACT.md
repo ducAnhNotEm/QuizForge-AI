@@ -150,9 +150,11 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 | `VALIDATION_ERROR` | 422 | Body sai kiểu/thiếu trường (FastAPI/Pydantic) | Hiển thị lỗi từng trường |
 | `SERVICE_UNAVAILABLE` | 503 | Chưa cấu hình embedding provider / ChromaDB | Kiểm tra biến môi trường và khởi động lại backend |
 | `DIAGNOSTIC_NOT_READY` | 422 | Kho câu hỏi của môn có dưới 4 câu dùng được (đã loại `rejected`) | Sinh thêm câu hỏi từ tài liệu rồi thử lại |
-| `DIAGNOSTIC_NOT_FOUND` | 404 | `session_id` không tồn tại trong RAM (backend restart) | Bắt đầu bài kiểm tra mới |
+| `DIAGNOSTIC_NOT_FOUND` | 404 | `session_id` không tồn tại hoặc đã hết hạn TTL | Bắt đầu bài kiểm tra mới |
 | `DIAGNOSTIC_COMPLETED` | 409 | Gửi đáp án cho phiên đã có kết quả | Hiển thị kết quả, không gửi lại |
 | `DIAGNOSTIC_QUESTION_MISMATCH` | 409 | `question_id` không phải câu đang được phục vụ | Tải lại phiên bằng `GET /api/diagnostics/{session_id}` |
+| `RATE_LIMITED` | 429 | Vượt rate limit in-process cho endpoint tốn LLM/embedding; có `Retry-After` | Chờ `details.retry_after_seconds` rồi thử lại |
+| `INTERNAL_ERROR` | 500 | Lỗi ngoài dự kiến ở backend (đã ghi log server) | Hiển thị thông báo chung kèm `request_id` (nếu có) để đối chiếu log |
 
 ---
 
@@ -174,10 +176,18 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
   "error": {
     "code": "EMPTY_DOCUMENT",
     "message": "File tải lên không có nội dung chữ để trích xuất.",
-    "details": {}
+    "details": {"request_id": "3f2c9a1b7d4e4c8fa9e2b1c0d5f6a7b8"}
   }
 }
 ```
+
+- Mọi response HTTP có header `X-Request-ID`; client có thể gửi `X-Request-ID`
+  an toàn (8–128 ký tự `[A-Za-z0-9._-]`) để giữ mạch log, giá trị không hợp lệ
+  sẽ được thay bằng UUID mới.
+- `error.details.request_id` được thêm vào mọi lỗi để UI hiển thị kèm hint.
+- Log backend là JSON có `timestamp`, `request_id`, `method`, `path`, `status`,
+  `duration_ms`; query, body, nội dung tài liệu/chat và API key không được log
+  hoặc được che bằng `[REDACTED]`.
 
 ---
 
@@ -333,8 +343,14 @@ câu hỏi, khái niệm và hồ sơ năng lực sống qua lần restart:
   ép ràng buộc duy nhất.
 - `create_app(services=...)` vẫn nhận repository thay thế; test truyền
   `AppServices` in-memory. `AppServices.from_environment()` là nơi chọn backend.
-- Phiên làm bài (`diagnostic session`) vẫn nằm trong RAM vì là dữ liệu ngắn hạn;
-  hồ sơ mastery thì được persist ngay sau mỗi câu trả lời.
+- Phiên làm bài (`diagnostic session`) được lưu trong bảng
+  `diagnostic_sessions` cùng transaction ngắn sau mỗi câu trả lời, nên restart
+  backend không làm mất bài đang làm. Session có TTL (mặc định 7 ngày, đổi qua
+  `QUIZFORGE_SESSION_TTL_DAYS`) và được dọn khi khởi động; nộp lặp câu cuối
+  trả `409 DIAGNOSTIC_COMPLETED`. Hồ sơ mastery vẫn được persist ngay sau mỗi
+  câu trả lời.
+- Schema có bảng `schema_version`; khi mở DB cũ chưa đúng version, backend tạo
+  bản sao `<db>.bak-<UTC timestamp>` trước khi áp dụng thay đổi chỉ-thêm.
 
 ### 7.4. Kiểm tra đầu vào thích ứng và hồ sơ năng lực
 
@@ -628,6 +644,13 @@ Quy tắc blueprint (`backend/exam_plan.py`):
 8. LLM được gọi theo batch tối đa 10 câu/lần. Câu qua quality gate được lưu
    thẳng với `status = "accepted"` để học sinh không phải duyệt thủ công;
    `PATCH /api/questions/{id}/review` vẫn tồn tại cho kho câu hỏi/quản trị.
+9. Trước khi gọi LLM, backend tái sử dụng câu `accepted` khớp đúng cặp
+   (chunk nguồn, mức Bloom) trong kế hoạch; các slot đã có câu từ kho không
+   được gửi đi sinh lại. Nếu mọi slot đều được tái sử dụng, backend không khởi
+   tạo LLM client.
+10. Các request upload trong cùng học phần và các request tạo đề trong cùng học
+    phần được tuần tự hóa bằng khóa theo tài nguyên. Đây là khóa in-process,
+    phù hợp khi backend chạy một worker; nhiều worker sẽ cần khóa phân tán.
 
 Response `data` (201):
 
@@ -725,5 +748,5 @@ Response `data` (201):
   kế tiếp. Mức đã mở được lưu vào profile SQLite nên không mất khi restart.
 - Hồ sơ `GET /profile` cộng dồn cả `cognitive` và `cognitive_level` qua các đề,
   nên tab Kết quả học tập không cần lưu lịch sử riêng ở trình duyệt.
-- Phiên làm bài vẫn nằm trong RAM: backend restart sẽ mất phiên đang làm, nhưng
-  câu hỏi và hồ sơ đã lưu SQLite vẫn còn.
+- Phiên làm bài nằm trong SQLite (`diagnostic_sessions`) nên restart giữa bài
+  vẫn làm tiếp được; câu hỏi và hồ sơ cũng còn nguyên.
