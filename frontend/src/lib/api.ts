@@ -1,6 +1,10 @@
 import type {
   AnswerDiagnosticRequest,
   ApiEnvelope,
+  AssistantAnswer,
+  AssistantChatRequest,
+  AssistantConversationDetail,
+  AssistantConversationSummary,
   Course,
   CreateExamRequest,
   DiagnosticSession,
@@ -89,6 +93,25 @@ function getBaseErrorHint(
       return "Đề chưa đủ 10 câu. Những câu đã sinh/tái sử dụng được lưu lại; bấm tạo đề lần nữa để dùng tiếp, hoặc kiểm tra tài liệu và kết nối LLM.";
     case "REQUEST_TIMEOUT":
       return "Backend phản hồi quá lâu. Kiểm tra kết nối LLM/embedding rồi thử lại.";
+    case "REQUEST_ABORTED":
+      return "Yêu cầu đã bị hủy.";
+    case "CONVERSATION_NOT_FOUND":
+      return "Hội thoại không tồn tại hoặc đã bị xóa. Hãy chọn hội thoại khác hoặc tạo hội thoại mới.";
+    case "CONVERSATION_SCOPE_MISMATCH":
+      return "Hội thoại đã gắn với phạm vi tài liệu khác. Hãy tạo hội thoại mới cho phạm vi này.";
+    case "ASSISTANT_MESSAGE_TOO_LONG": {
+      const maxChars =
+        typeof details.max_chars === "number" ? details.max_chars : 2000;
+      return `Tin nhắn quá dài; giới hạn ${maxChars} ký tự.`;
+    }
+    case "ASSISTANT_DISABLED":
+      return "Trợ lý học tập đang tắt trên backend (QUIZFORGE_ASSISTANT_ENABLED=false).";
+    case "DOCUMENT_NOT_FOUND":
+      return "Tài liệu không còn tồn tại. Tải lại danh sách tài liệu rồi thử lại.";
+    case "DOCUMENT_NOT_IN_COURSE":
+      return "Tài liệu đã chọn không thuộc học phần này.";
+    case "INPUT_TOO_LARGE":
+      return "Ngữ cảnh và lịch sử hội thoại vượt giới hạn mô hình. Hãy tạo hội thoại mới hoặc hỏi ngắn hơn.";
     case "RATE_LIMITED": {
       const retryAfter =
         typeof details.retry_after_seconds === "number"
@@ -122,6 +145,9 @@ export function getErrorHint(
 const DEFAULT_TIMEOUT_MS = 60_000;
 const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const GENERATION_TIMEOUT_MS = 10 * 60_000;
+// A tutor turn can retry an LLM call several times, so leave more headroom
+// than a normal request while still bounding a hung backend.
+const ASSISTANT_TIMEOUT_MS = 3 * 60_000;
 
 export function resolveApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
@@ -142,10 +168,22 @@ async function requestJson<T>(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = init.signal;
+  const forwardAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", forwardAbort);
+    }
+  }
   let response: Response;
   try {
     response = await fetchImpl(url, { ...init, signal: controller.signal });
   } catch (err) {
+    if (externalSignal?.aborted) {
+      throw new QuizForgeApiError(0, "REQUEST_ABORTED", "Yêu cầu đã bị hủy.");
+    }
     if (controller.signal.aborted) {
       throw new QuizForgeApiError(
         0,
@@ -162,6 +200,7 @@ async function requestJson<T>(
     );
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", forwardAbort);
   }
 
   let payload: ApiEnvelope<T> | null = null;
@@ -337,6 +376,58 @@ export function createQuizForgeClient(fetchImpl: typeof fetch = fetch) {
       return requestJson<LearnerProfile>(
         `/api/courses/${encodeURIComponent(courseId)}/profile?${params.toString()}`,
         {},
+        fetchImpl
+      );
+    },
+
+    assistantChat: (
+      courseId: string,
+      body: AssistantChatRequest,
+      options: { signal?: AbortSignal } = {}
+    ) =>
+      requestJson<AssistantAnswer>(
+        `/api/courses/${encodeURIComponent(courseId)}/assistant/chat`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: options.signal,
+        },
+        fetchImpl,
+        ASSISTANT_TIMEOUT_MS
+      ),
+
+    listConversations: (courseId: string, learnerId = "local-learner") => {
+      const params = new URLSearchParams({ learner_id: learnerId });
+      return requestJson<AssistantConversationSummary[]>(
+        `/api/courses/${encodeURIComponent(courseId)}/assistant/conversations?${params.toString()}`,
+        {},
+        fetchImpl
+      );
+    },
+
+    getConversation: (
+      courseId: string,
+      conversationId: string,
+      learnerId = "local-learner"
+    ) => {
+      const params = new URLSearchParams({ learner_id: learnerId });
+      return requestJson<AssistantConversationDetail>(
+        `/api/courses/${encodeURIComponent(courseId)}/assistant/conversations/${encodeURIComponent(conversationId)}?${params.toString()}`,
+        {},
+        fetchImpl
+      );
+    },
+
+    deleteConversation: (
+      courseId: string,
+      conversationId: string,
+      learnerId = "local-learner"
+    ) => {
+      const params = new URLSearchParams({ learner_id: learnerId });
+      return requestJson<{ deleted: boolean; conversation_id: string }>(
+        `/api/courses/${encodeURIComponent(courseId)}/assistant/conversations/${encodeURIComponent(conversationId)}?${params.toString()}`,
+        { method: "DELETE" },
         fetchImpl
       );
     },

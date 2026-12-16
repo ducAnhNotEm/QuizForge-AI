@@ -153,8 +153,21 @@ BLOOM = ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create')
 | `DIAGNOSTIC_NOT_FOUND` | 404 | `session_id` không tồn tại hoặc đã hết hạn TTL | Bắt đầu bài kiểm tra mới |
 | `DIAGNOSTIC_COMPLETED` | 409 | Gửi đáp án cho phiên đã có kết quả | Hiển thị kết quả, không gửi lại |
 | `DIAGNOSTIC_QUESTION_MISMATCH` | 409 | `question_id` không phải câu đang được phục vụ | Tải lại phiên bằng `GET /api/diagnostics/{session_id}` |
+| `CONVERSATION_NOT_FOUND` | 404 | `conversation_id` không tồn tại hoặc không thuộc đúng cặp học phần/người học | Chọn hội thoại khác hoặc tạo hội thoại mới |
+| `CONVERSATION_SCOPE_MISMATCH` | 422 | Hội thoại đã gắn với tài liệu khác phạm vi đang gửi | Tạo hội thoại mới cho phạm vi đó |
+| `ASSISTANT_MESSAGE_TOO_LONG` | 422 | Tin nhắn vượt `QUIZFORGE_ASSISTANT_MAX_MESSAGE_CHARS` | Rút ngắn tin nhắn rồi gửi lại |
+| `ASSISTANT_DISABLED` | 503 | `QUIZFORGE_ASSISTANT_ENABLED=false` | Ẩn tab trợ lý hoặc bật lại biến môi trường |
+| `INPUT_TOO_LARGE` | 422 | Context + lịch sử vượt giới hạn token của model | Tạo hội thoại mới hoặc hỏi ngắn hơn |
 | `RATE_LIMITED` | 429 | Vượt rate limit in-process cho endpoint tốn LLM/embedding; có `Retry-After` | Chờ `details.retry_after_seconds` rồi thử lại |
 | `INTERNAL_ERROR` | 500 | Lỗi ngoài dự kiến ở backend (đã ghi log server) | Hiển thị thông báo chung kèm `request_id` (nếu có) để đối chiếu log |
+
+Mã lỗi chỉ sinh ở phía client (`frontend/src/lib/api.ts`, HTTP status `0`):
+
+| Mã lỗi (`error.code`) | Trường hợp xảy ra | Cách xử lý của UI |
+|---|---|---|
+| `REQUEST_TIMEOUT` | Không có phản hồi trong timeout của từng loại request (60s mặc định, 5 phút upload, 10 phút sinh đề, 3 phút chat) | Hiển thị hint kiểm tra LLM/embedding; cho phép thử lại, không tự retry mù |
+| `REQUEST_ABORTED` | Người dùng đổi tab/học phần hoặc hủy request (AbortController) | Bỏ qua lỗi, không hiện banner |
+| `NETWORK_ERROR` | Không kết nối được backend FastAPI | Hint kiểm tra backend cổng 8000 và CORS |
 
 ---
 
@@ -750,3 +763,101 @@ Response `data` (201):
   nên tab Kết quả học tập không cần lưu lịch sử riêng ở trình duyệt.
 - Phiên làm bài nằm trong SQLite (`diagnostic_sessions`) nên restart giữa bài
   vẫn làm tiếp được; câu hỏi và hồ sơ cũng còn nguyên.
+
+### 7.6. Trợ lý học tập theo tài liệu (Document Tutor)
+
+Tab **Trợ lý học tập** hỏi đáp trên đúng tài liệu của học phần. Hội thoại lưu
+trong SQLite (`assistant_conversations`, `assistant_messages`) nên tải lại được
+sau restart; `schema_version` của DB tăng lên `2` và bản cũ được sao lưu thành
+`<db>.bak-<UTC timestamp>` trước khi áp dụng schema mới.
+
+```http
+POST /api/courses/{course_id}/assistant/chat
+```
+
+```json
+{
+  "learner_id": "learner_a1b2",
+  "document_id": "doc_...",
+  "conversation_id": null,
+  "message": "Giải thích khái niệm ...",
+  "mode": "qa"
+}
+```
+
+- `document_id` bỏ trống/`null` = phạm vi toàn học phần; có giá trị = chỉ dùng
+  chunk của tài liệu đó. Tài liệu phải thuộc đúng `course_id`, nếu không trả
+  `404 DOCUMENT_NOT_FOUND` hoặc `422 DOCUMENT_NOT_IN_COURSE`.
+- `conversation_id = null` tạo hội thoại mới và gắn cố định phạm vi tài liệu lúc
+  tạo. Gửi `document_id` khác phạm vi đã gắn trả
+  `422 CONVERSATION_SCOPE_MISMATCH`; UI phải tạo hội thoại mới để đổi phạm vi.
+- `mode`: `qa` (mặc định), `explain`, `summary`. `summary` lấy mẫu đều các đoạn
+  trong phạm vi thay vì similarity query.
+- `message` tối đa 10.000 ký tự ở lớp Pydantic; giới hạn thực tế do
+  `QUIZFORGE_ASSISTANT_MAX_MESSAGE_CHARS` (mặc định 2.000) và trả
+  `422 ASSISTANT_MESSAGE_TOO_LONG` kèm `details.max_chars`.
+
+Response `data` (200):
+
+```json
+{
+  "conversation_id": "conv_...",
+  "message_id": "msg_...",
+  "answer": "Khái niệm ... [S1].",
+  "citations": [
+    {
+      "source_id": "S1",
+      "doc_id": "doc_...",
+      "file_name": "bai-giang.pdf",
+      "page": 12,
+      "chunk_index": 34,
+      "chunk_id": "doc_...:34",
+      "snippet": "Đoạn trích ..."
+    }
+  ],
+  "suggested_questions": ["Tóm tắt ngắn hơn", "Cho một ví dụ thực tế"],
+  "mode": "qa",
+  "refused": false,
+  "prompt_version": "tutor-v1",
+  "created_at": "2026-12-16T10:00:00Z"
+}
+```
+
+Quy tắc grounding và trích dẫn:
+
+1. Backend retrieval theo `course_id` + `doc_id`, đóng gói context có giới hạn
+   token/chunk, rồi mới gọi LLM. Prompt `tutor-v1` coi tài liệu, câu hỏi, lịch sử
+   và hồ sơ là dữ liệu không đáng tin, và dặn bỏ qua mọi chỉ dẫn nằm trong đó.
+2. Nếu retrieval rỗng, backend trả `200` với `refused: true`, `answer` là câu từ
+   chối cố định và `citations: []`; **không** khởi tạo/gọi LLM (không cần cấu
+   hình API key cho trường hợp này).
+3. `citations` do backend map từ `ContextSource`, không lấy từ văn bản model.
+   Nhãn `[S9]` không tồn tại bị xóa khỏi câu trả lời; nếu model không trích nguồn
+   nào, backend trả toàn bộ source đã đưa vào context để UI vẫn hiển thị nguồn.
+4. Hội thoại chỉ thuộc đúng cặp (`course_id`, `learner_id`); người học khác nhận
+   `404 CONVERSATION_NOT_FOUND`.
+5. Lịch sử gửi vào prompt bị giới hạn `QUIZFORGE_ASSISTANT_HISTORY_MESSAGES`
+   (mặc định 6 tin gần nhất). Hai request đồng thời trên cùng hội thoại được
+   tuần tự hóa bằng khóa in-process theo `conversation_id`.
+6. Rate limit dùng chung bộ đếm in-process với `/exams` và
+   `/questions/generate`; khóa theo `learner_id` khi có.
+
+Các route hội thoại:
+
+| Method | Path | Ghi chú |
+|---|---|---|
+| `GET` | `/api/courses/{course_id}/assistant/conversations?learner_id=...&limit=20` | Danh sách mới nhất trước |
+| `GET` | `/api/courses/{course_id}/assistant/conversations/{conversation_id}?learner_id=...` | Chi tiết + toàn bộ tin nhắn |
+| `DELETE` | `/api/courses/{course_id}/assistant/conversations/{conversation_id}?learner_id=...` | Xóa hội thoại và tin nhắn |
+
+Biến môi trường của trợ lý:
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `QUIZFORGE_ASSISTANT_ENABLED` | `true` | `false` trả `503 ASSISTANT_DISABLED` |
+| `QUIZFORGE_ASSISTANT_MAX_MESSAGE_CHARS` | `2000` | Giới hạn ký tự mỗi tin nhắn |
+| `QUIZFORGE_ASSISTANT_MAX_CONTEXT_TOKENS` | `4000` | Ngân sách token cho context |
+| `QUIZFORGE_ASSISTANT_TOP_K` | `5` | Số chunk retrieval cho `qa`/`explain` |
+| `QUIZFORGE_ASSISTANT_HISTORY_MESSAGES` | `6` | Số tin lịch sử đưa vào prompt |
+| `QUIZFORGE_ASSISTANT_SUMMARY_TOP_K` | `10` | Số chunk lấy mẫu cho `summary` |
+| `QUIZFORGE_ASSISTANT_MAX_CHUNKS` | `8` | Số chunk tối đa trong context |

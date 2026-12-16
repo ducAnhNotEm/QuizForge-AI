@@ -25,7 +25,7 @@ Dự án tham khảo kiến trúc từ [QuestGen-AI-Agent](https://github.com/cR
 |---|---|---|
 | **SV1** | RAG & Document Pipeline | `backend/documents.py`, `backend/ingestion.py`, `backend/retrieval.py` (Upload, trích xuất text, chia chunk, vector indexing) |
 | **SV2** | Question Generation & Quality | `backend/generation.py`, `backend/exam_plan.py`, `backend/quality_gate.py` (Blueprint Bloom, prompt, validate JSON Schema, chống trùng lặp) |
-| **SV3** | UI & E2E Integration, QA | `frontend/src/app/page.tsx`, `frontend/src/components/` (UI 3 tab, làm đề, kết quả nhận thức, điều phối API và kiểm thử tích hợp) |
+| **SV3** | UI & E2E Integration, QA | `frontend/src/app/page.tsx`, `frontend/src/components/` (UI 4 tab, làm đề, kết quả nhận thức, trợ lý học tập, điều phối API và kiểm thử tích hợp) |
 
 ---
 
@@ -64,6 +64,12 @@ Biến môi trường tối thiểu (mặc định dùng Ollama local):
 | `QUIZFORGE_SESSION_TTL_DAYS` | TTL của phiên làm bài trước khi bị dọn; mặc định `7` |
 | `QUIZFORGE_CORS_ORIGINS` | Danh sách origin frontend, phân tách bằng dấu phẩy; mặc định chỉ `http://localhost:3000`, không dùng `*` |
 | `QUIZFORGE_RATE_LIMIT_PER_MINUTE` | Rate limit in-process cho endpoint tốn LLM/embedding (`/exams`, `/questions/generate`, `/assistant/chat`); mặc định `30`, đặt `0` để tắt khi test local |
+| `QUIZFORGE_ASSISTANT_ENABLED` | Bật/tắt trợ lý học tập; mặc định `true`, đặt `false` để trả `503 ASSISTANT_DISABLED` |
+| `QUIZFORGE_ASSISTANT_MAX_MESSAGE_CHARS` | Giới hạn ký tự mỗi tin nhắn chat; mặc định `2000` |
+| `QUIZFORGE_ASSISTANT_MAX_CONTEXT_TOKENS` | Ngân sách token context gửi LLM; mặc định `4000` |
+| `QUIZFORGE_ASSISTANT_TOP_K` / `QUIZFORGE_ASSISTANT_SUMMARY_TOP_K` | Số chunk retrieval cho hỏi đáp/giải thích và cho tóm tắt; mặc định `5` / `10` |
+| `QUIZFORGE_ASSISTANT_HISTORY_MESSAGES` | Số tin nhắn gần nhất đưa vào prompt; mặc định `6` |
+| `QUIZFORGE_ASSISTANT_MAX_CHUNKS` | Số chunk tối đa trong một context; mặc định `8` |
 
 > Dữ liệu môn học, tài liệu, câu hỏi, khái niệm, hồ sơ năng lực và phiên làm bài
 > được lưu vào SQLite và tồn tại qua lần restart (phiên hết hạn theo TTL).
@@ -86,10 +92,13 @@ python -m pytest -q
 ```
 
 Luồng MVP đã nối: tạo môn → tải tài liệu → tạo đề trải đều trên tài liệu (10–50
-câu, đủ 6 mức Bloom, dễ → khó) → làm bài → xem kết quả theo mức nhận thức.
-Giao diện học sinh chỉ còn 3 tab: **Không gian học**, **Bài kiểm tra**, **Kết quả
-học tập**. Các API sinh câu hỏi/duyệt câu hỏi cũ vẫn tồn tại cho kho câu hỏi nội
-bộ nhưng không còn nút thừa trên UI. Đặc tả chi tiết ở
+câu, đủ 6 mức Bloom, dễ → khó) → làm bài → xem kết quả theo mức nhận thức →
+hỏi đáp với trợ lý dựa trên chính tài liệu. Giao diện học sinh có 4 tab:
+**Không gian học**, **Bài kiểm tra**, **Kết quả học tập**, **Trợ lý học tập**.
+Trợ lý trả lời kèm chip trích dẫn (file, trang/đoạn, đoạn trích), từ chối khi
+tài liệu không có thông tin, và lưu hội thoại vào SQLite để tải lại sau restart.
+Các API sinh câu hỏi/duyệt câu hỏi cũ vẫn tồn tại cho kho câu hỏi nội bộ nhưng
+không còn nút thừa trên UI. Đặc tả chi tiết ở
 [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) mục 7.
 
 ---

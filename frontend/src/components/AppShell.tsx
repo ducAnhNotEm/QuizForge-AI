@@ -9,6 +9,7 @@ import {
   FolderPlus,
   GraduationCap,
   Menu,
+  MessageCircle,
   Sparkles,
   Target,
   WifiOff,
@@ -16,7 +17,7 @@ import {
 } from "lucide-react";
 import type { Course, HealthData } from "@/lib/types";
 
-export type AppTab = "workspace" | "exam" | "results";
+export type AppTab = "workspace" | "exam" | "results" | "assistant";
 
 interface AppShellProps {
   activeTab: AppTab;
@@ -54,6 +55,12 @@ const NAV_ITEMS: Array<{
     label: "Kết quả học tập",
     hint: "Mức nhận thức",
     icon: <BarChart3 className="h-[18px] w-[18px]" />,
+  },
+  {
+    id: "assistant",
+    label: "Trợ lý học tập",
+    hint: "Hỏi đáp từ tài liệu",
+    icon: <MessageCircle className="h-[18px] w-[18px]" />,
   },
 ];
 
