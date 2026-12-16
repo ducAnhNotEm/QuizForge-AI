@@ -8,10 +8,9 @@ Dự án tham khảo kiến trúc từ [QuestGen-AI-Agent](https://github.com/cR
 
 ## 📚 Tài liệu Dự án
 
-- 🤖 [Tài liệu bối cảnh & Handoff cho Claude / AI (CLAUDE_PROJECT_CONTEXT.md)](CLAUDE_PROJECT_CONTEXT.md)
-- 📑 [Báo cáo phân công nhiệm vụ nhóm 3 người (BAO_CAO_PHAN_CONG_NHIEM_VU.md)](BAO_CAO_PHAN_CONG_NHIEM_VU.md)
 - 🧭 [Kế hoạch triển khai thực tế v2 — baseline 04-12-2026 (IMPLEMENTATION_PLAN_V2.md)](IMPLEMENTATION_PLAN_V2.md)
 - 📋 [Kế hoạch triển khai lịch sử (IMPLEMENTATION_PLAN.md)](IMPLEMENTATION_PLAN.md)
+- 🚦 [Lộ trình việc tiếp theo (docs/NEXT_STEPS.md)](docs/NEXT_STEPS.md)
 - 🔌 [Hợp đồng API & JSON Schema (docs/API_CONTRACT.md)](docs/API_CONTRACT.md)
 - 🏛️ [Kiến trúc hệ thống tổng quan (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
 - 🧠 [Pipeline nhúng và lưu vector (docs/INGESTION.md)](docs/INGESTION.md)
@@ -61,11 +60,20 @@ Biến môi trường tối thiểu (mặc định dùng Ollama local):
 | `QUIZFORGE_EMBEDDING_MODEL` | Model nhúng; mặc định tùy provider (`embeddinggemma`, `gemini-embedding-001`, `text-embedding-3-small`) |
 | `QUIZFORGE_RETRIEVAL_MAX_DISTANCE` | Ngưỡng cosine distance tối đa của kết quả tìm kiếm; mặc định `0.45`, nên nâng ~`0.7` khi dùng `text-embedding-3-small` |
 | `QUIZFORGE_CHROMA_PATH` | Thư mục lưu ChromaDB |
-| `QUIZFORGE_DB_PATH` | File SQLite cho môn học/tài liệu/câu hỏi/concept/hồ sơ; mặc định `backend/data/quizforge.db`, đặt `memory` để chạy tạm |
-| `QUIZFORGE_CORS_ORIGINS` | Danh sách origin frontend, phân tách bằng dấu phẩy |
+| `QUIZFORGE_DB_PATH` | File SQLite cho môn học/tài liệu/câu hỏi/concept/hồ sơ/phiên làm bài; mặc định `backend/data/quizforge.db`, đặt `memory` để chạy tạm |
+| `QUIZFORGE_SESSION_TTL_DAYS` | TTL của phiên làm bài trước khi bị dọn; mặc định `7` |
+| `QUIZFORGE_CORS_ORIGINS` | Danh sách origin frontend, phân tách bằng dấu phẩy; mặc định chỉ `http://localhost:3000`, không dùng `*` |
+| `QUIZFORGE_RATE_LIMIT_PER_MINUTE` | Rate limit in-process cho endpoint tốn LLM/embedding (`/exams`, `/questions/generate`, `/assistant/chat`); mặc định `30`, đặt `0` để tắt khi test local |
 
-> Dữ liệu môn học, tài liệu, câu hỏi, khái niệm và hồ sơ năng lực được lưu vào
-> SQLite và tồn tại qua lần restart. Phiên làm bài (bài kiểm tra) vẫn nằm trong RAM.
+> Dữ liệu môn học, tài liệu, câu hỏi, khái niệm, hồ sơ năng lực và phiên làm bài
+> được lưu vào SQLite và tồn tại qua lần restart (phiên hết hạn theo TTL).
+> Request lỗi trả `error.details.request_id` và header `X-Request-ID` để đối chiếu
+> log; API key và nội dung tài liệu/chat không được ghi log.
+>
+> **Giới hạn bản local:** không có auth, `learner_id` do client gửi, khóa tuần tự
+> và rate limit đều in-process (chỉ đúng với một worker), SQLite single writer.
+> Nếu deploy public cần bổ sung auth, TLS, rate limit phân tán/phía gateway, DB
+> multi-user và quy trình backup.
 >
 > Khi đổi provider/model embedding, vector cũ không dùng lại được: xóa thư mục
 > Chroma hiện tại (hoặc đặt `QUIZFORGE_CHROMA_COLLECTION` mới) rồi upload lại
@@ -97,4 +105,6 @@ npm run dev
 Mở `http://localhost:3000`. Next.js proxy `/api/*` sang backend
 `http://127.0.0.1:8000`; chạy backend trước khi mở UI.
 
-Kiểm tra frontend: `npm test`, `npx tsc --noEmit`, `npm run build`.
+Kiểm tra frontend: `npm test`, `npm run lint`, `npx tsc --noEmit`, `npm run build`.
+Frontend đang dùng Next.js `15.5.31` (bản vá nhánh 15.x) kèm override `postcss`
+`8.5.35` để `npm audit` sạch lỗ hổng đã biết tại thời điểm nâng cấp.
