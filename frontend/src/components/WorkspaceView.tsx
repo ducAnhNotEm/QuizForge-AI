@@ -18,6 +18,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { QuizForgeApiError } from "@/lib/api";
+import { plannedQuestionShortfall } from "@/lib/exam-coverage";
 import {
   MAX_UPLOAD_MB,
   type Course,
@@ -74,6 +75,7 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const lastShortfall = plannedQuestionShortfall(lastCoverage);
 
   const handleFilePick = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -391,6 +393,12 @@ export function WorkspaceView({
                 <p className="mt-0.5 text-[11px] text-on-surface-variant">
                   Đề giới hạn số câu nên chỉ lấy mẫu{" "}
                   {lastCoverage.chunks_sampled}/{lastCoverage.chunks_total} đoạn.
+                </p>
+              )}
+              {lastShortfall > 0 && (
+                <p className="mt-1 rounded-lg bg-tertiary-fixed/40 px-2 py-1 text-[11px] font-semibold text-on-tertiary-fixed-variant">
+                  Thiếu {lastShortfall}/{lastCoverage.questions_planned} câu so
+                  với kế hoạch; đề đã bù tối đa từ kho và bù phủ.
                 </p>
               )}
             </section>

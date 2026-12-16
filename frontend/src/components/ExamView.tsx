@@ -19,6 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { QuizForgeApiError } from "@/lib/api";
+import { bloomShortfalls, plannedQuestionShortfall } from "@/lib/exam-coverage";
 import {
   BLOOM_META,
   DIFFICULTY_META,
@@ -425,6 +426,8 @@ export function ExamView({
     const resultUnlockedOrder = resultGate
       ? BLOOM_META[resultGate.unlocked_level].order
       : BLOOM_ORDER.length;
+    const questionShortfall = plannedQuestionShortfall(coverage);
+    const tierGaps = bloomShortfalls(blueprint, cognitive);
     return (
       <div className="mx-auto max-w-5xl space-y-5">
         {header}
@@ -577,6 +580,33 @@ export function ExamView({
                   <p className="mt-0.5">
                     Đề giới hạn số câu nên chỉ lấy mẫu{" "}
                     {coverage.chunks_sampled}/{coverage.chunks_total} đoạn.
+                  </p>
+                )}
+                {questionShortfall > 0 ? (
+                  <p className="mt-1 rounded-lg bg-tertiary-fixed/40 px-2 py-1 font-semibold text-on-tertiary-fixed-variant">
+                    Thiếu {questionShortfall}/{coverage.questions_planned} câu
+                    so với kế hoạch; đề vẫn dùng được với các câu đã bù.
+                  </p>
+                ) : tierGaps.length > 0 ? (
+                  <p className="mt-1 rounded-lg bg-tertiary-fixed/40 px-2 py-1 font-semibold text-on-tertiary-fixed-variant">
+                    Đủ {coverage.questions_planned} câu nhưng thiếu ở một số mức
+                    nhận thức.
+                  </p>
+                ) : (
+                  <p className="mt-0.5 font-semibold text-secondary">
+                    Đủ {coverage.questions_planned} câu theo kế hoạch.
+                  </p>
+                )}
+                {tierGaps.length > 0 && (
+                  <p className="mt-0.5">
+                    Mức thiếu câu:{" "}
+                    {tierGaps
+                      .map(
+                        (gap) =>
+                          `${BLOOM_META[gap.bloom_level].label} ${gap.actual}/${gap.planned}`
+                      )
+                      .join(" · ")}
+                    .
                   </p>
                 )}
                 {coverage.rejected > 0 && (
