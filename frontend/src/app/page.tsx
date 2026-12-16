@@ -17,6 +17,7 @@ import {
   type TargetMCQuestion,
 } from "@/lib/types";
 import { AppShell, type AppTab } from "@/components/AppShell";
+import { AssistantView } from "@/components/AssistantView";
 import { CreateCourseModal } from "@/components/CreateCourseModal";
 import { ExamView } from "@/components/ExamView";
 import { ResultsView } from "@/components/ResultsView";
@@ -359,6 +360,15 @@ export default function HomePage() {
             onStartExam={handleStartExam}
             onOpenWorkspace={() => setActiveTab("workspace")}
             onOpenExam={() => setActiveTab("exam")}
+          />
+        )}
+
+        {activeTab === "assistant" && (
+          <AssistantView
+            course={selectedCourse}
+            documents={documents}
+            learnerId={learnerId}
+            onOpenWorkspace={() => setActiveTab("workspace")}
           />
         )}
       </AppShell>

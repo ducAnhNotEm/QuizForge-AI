@@ -37,6 +37,7 @@ import logging
 import shutil
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,9 +70,10 @@ from backend.question_bank import (
     apply_question_edits,
 )
 from backend.schemas import DocumentChunk, QuestionStatus, RetrievedChunk, TargetMCQuestion
+from backend.tutor import AssistantConversation, AssistantMessage
 
 DEFAULT_DB_FILENAME = "quizforge.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +137,28 @@ CREATE TABLE IF NOT EXISTS diagnostic_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_course_learner
     ON diagnostic_sessions (course_id, learner_id);
+
+CREATE TABLE IF NOT EXISTS assistant_conversations (
+    conversation_id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL,
+    learner_id TEXT NOT NULL,
+    document_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_conv_course_learner
+    ON assistant_conversations (course_id, learner_id);
+
+CREATE TABLE IF NOT EXISTS assistant_messages (
+    message_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_msg_conv
+    ON assistant_messages (conversation_id, created_at);
 """
 
 
@@ -1088,3 +1112,221 @@ class SqliteSessionStore:
                 (cutoff,),
             )
             return int(cursor.rowcount or 0)
+
+
+# --------------------------------------------------------------------------- #
+# Assistant conversations
+# --------------------------------------------------------------------------- #
+
+
+def _assistant_conversation_from_row(
+    row: sqlite3.Row, *, message_count: int = 0
+) -> AssistantConversation:
+    return AssistantConversation(
+        conversation_id=str(row["conversation_id"]),
+        course_id=str(row["course_id"]),
+        learner_id=str(row["learner_id"]),
+        document_id=row["document_id"],
+        created_at=_parse_datetime(row["created_at"]) or _utcnow(),
+        updated_at=_parse_datetime(row["updated_at"]) or _utcnow(),
+        message_count=message_count,
+    )
+
+
+def _assistant_message_from_row(row: sqlite3.Row) -> AssistantMessage:
+    try:
+        raw_citations = json.loads(row["citations_json"] or "[]")
+    except (TypeError, json.JSONDecodeError):
+        raw_citations = []
+    citations = (
+        tuple(item for item in raw_citations if isinstance(item, dict))
+        if isinstance(raw_citations, list)
+        else ()
+    )
+    return AssistantMessage(
+        message_id=str(row["message_id"]),
+        conversation_id=str(row["conversation_id"]),
+        role="assistant" if str(row["role"]) == "assistant" else "user",
+        content=str(row["content"]),
+        citations=citations,
+        created_at=_parse_datetime(row["created_at"]) or _utcnow(),
+    )
+
+
+class SqliteAssistantStore:
+    """SQLite-backed tutor conversations and messages."""
+
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    def create_conversation(
+        self,
+        *,
+        course_id: str,
+        learner_id: str,
+        document_id: Optional[str],
+        conversation_id: Optional[str] = None,
+    ) -> AssistantConversation:
+        now = _utcnow()
+        resolved_id = conversation_id or f"conv_{uuid.uuid4().hex[:16]}"
+        self._db.execute(
+            "INSERT INTO assistant_conversations "
+            "(conversation_id, course_id, learner_id, document_id, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                resolved_id,
+                course_id,
+                learner_id,
+                document_id,
+                _iso(now),
+                _iso(now),
+            ),
+        )
+        return AssistantConversation(
+            conversation_id=resolved_id,
+            course_id=course_id,
+            learner_id=learner_id,
+            document_id=document_id,
+            created_at=now,
+            updated_at=now,
+            message_count=0,
+        )
+
+    def get_conversation(
+        self, conversation_id: str
+    ) -> Optional[AssistantConversation]:
+        row = self._db.query_one(
+            "SELECT * FROM assistant_conversations WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        if row is None:
+            return None
+        count_row = self._db.query_one(
+            "SELECT COUNT(*) AS count FROM assistant_messages "
+            "WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        count = int(count_row["count"]) if count_row is not None else 0
+        return _assistant_conversation_from_row(row, message_count=count)
+
+    def list_conversations(
+        self, *, course_id: str, learner_id: str, limit: int = 50
+    ) -> list[AssistantConversation]:
+        rows = self._db.query_all(
+            "SELECT c.*, "
+            "(SELECT COUNT(*) FROM assistant_messages m "
+            " WHERE m.conversation_id = c.conversation_id) AS message_count "
+            "FROM assistant_conversations c "
+            "WHERE c.course_id = ? AND c.learner_id = ? "
+            "ORDER BY c.updated_at DESC, c.conversation_id DESC LIMIT ?",
+            (course_id, learner_id, max(0, int(limit))),
+        )
+        return [
+            _assistant_conversation_from_row(
+                row, message_count=int(row["message_count"] or 0)
+            )
+            for row in rows
+        ]
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM assistant_conversations WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute(
+                "DELETE FROM assistant_messages WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            conn.execute(
+                "DELETE FROM assistant_conversations WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            return True
+
+    def list_messages(
+        self, conversation_id: str, *, limit: Optional[int] = None
+    ) -> list[AssistantMessage]:
+        if limit is None:
+            rows = self._db.query_all(
+                "SELECT * FROM assistant_messages WHERE conversation_id = ? "
+                "ORDER BY created_at ASC, rowid ASC",
+                (conversation_id,),
+            )
+        else:
+            rows = self._db.query_all(
+                "SELECT * FROM ("
+                " SELECT * FROM assistant_messages WHERE conversation_id = ? "
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+                ") ORDER BY created_at ASC, rowid ASC",
+                (conversation_id, max(0, int(limit))),
+            )
+        return [_assistant_message_from_row(row) for row in rows]
+
+    def append_exchange(
+        self,
+        *,
+        conversation_id: str,
+        user_content: str,
+        assistant_content: str,
+        citations: Sequence[dict[str, Any]],
+        created_at: Optional[datetime] = None,
+    ) -> tuple[AssistantMessage, AssistantMessage]:
+        now = created_at or _utcnow()
+        user_message = AssistantMessage(
+            message_id=f"msg_{uuid.uuid4().hex[:16]}",
+            conversation_id=conversation_id,
+            role="user",
+            content=user_content,
+            citations=(),
+            created_at=now,
+        )
+        assistant_message = AssistantMessage(
+            message_id=f"msg_{uuid.uuid4().hex[:16]}",
+            conversation_id=conversation_id,
+            role="assistant",
+            content=assistant_content,
+            citations=tuple(dict(item) for item in citations),
+            created_at=now,
+        )
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM assistant_conversations WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"conversation {conversation_id!r} was not found")
+            conn.execute(
+                "INSERT INTO assistant_messages "
+                "(message_id, conversation_id, role, content, citations_json, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    user_message.message_id,
+                    conversation_id,
+                    "user",
+                    user_content,
+                    "[]",
+                    _iso(now),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO assistant_messages "
+                "(message_id, conversation_id, role, content, citations_json, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    assistant_message.message_id,
+                    conversation_id,
+                    "assistant",
+                    assistant_content,
+                    _json(list(assistant_message.citations)),
+                    _iso(now),
+                ),
+            )
+            conn.execute(
+                "UPDATE assistant_conversations SET updated_at = ? "
+                "WHERE conversation_id = ?",
+                (_iso(now), conversation_id),
+            )
+        return user_message, assistant_message

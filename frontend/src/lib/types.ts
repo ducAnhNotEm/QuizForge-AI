@@ -300,6 +300,65 @@ export interface ExamCreated {
   generation: ExamGenerationMeta;
 }
 
+// --------------------------------------------------------------------------- //
+// Document tutor (backend/tutor.py + /courses/{id}/assistant/*)
+// --------------------------------------------------------------------------- //
+
+export type AssistantMode = "qa" | "explain" | "summary";
+
+export interface TutorCitation {
+  source_id: string;
+  doc_id: string;
+  file_name: string;
+  page: number | null;
+  chunk_index: number;
+  chunk_id: string;
+  snippet: string;
+}
+
+export interface AssistantAnswer {
+  conversation_id: string;
+  message_id: string;
+  answer: string;
+  citations: TutorCitation[];
+  suggested_questions: string[];
+  mode: AssistantMode;
+  refused: boolean;
+  prompt_version: string;
+  created_at: string;
+}
+
+export interface AssistantMessage {
+  message_id: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: TutorCitation[];
+  created_at: string;
+}
+
+export interface AssistantConversationSummary {
+  conversation_id: string;
+  course_id: string;
+  learner_id: string;
+  document_id: string | null;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface AssistantConversationDetail
+  extends AssistantConversationSummary {
+  messages: AssistantMessage[];
+}
+
+export interface AssistantChatRequest {
+  learner_id?: string;
+  document_id?: string | null;
+  conversation_id?: string | null;
+  message: string;
+  mode?: AssistantMode;
+}
+
 
 export interface RejectedCandidate {
   index: number;

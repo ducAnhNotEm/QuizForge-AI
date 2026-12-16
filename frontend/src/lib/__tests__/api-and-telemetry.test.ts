@@ -340,3 +340,167 @@ test("deleteDocument calls the DELETE endpoint and exposes vector and question c
     { url: "/api/courses/course_1/documents/doc_1", method: "DELETE" },
   ]);
 });
+
+test("assistant chat posts scope and unwraps citations", async () => {
+  const calls: Array<{ url: string; method: string; body: string | null }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: typeof init?.body === "string" ? init.body : null,
+    });
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: {
+          conversation_id: "conv_1",
+          message_id: "msg_1",
+          answer: "Cảm biến đo nhiệt độ [S1].",
+          citations: [
+            {
+              source_id: "S1",
+              doc_id: "doc_1",
+              file_name: "bai.pdf",
+              page: 2,
+              chunk_index: 3,
+              chunk_id: "doc_1:3",
+              snippet: "Đoạn trích",
+            },
+          ],
+          suggested_questions: [],
+          mode: "explain",
+          refused: false,
+          prompt_version: "tutor-v1",
+          created_at: "2026-12-16T10:00:00Z",
+        },
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const client = createQuizForgeClient(mockFetch);
+  const answer = await client.assistantChat("course_1", {
+    learner_id: "learner_1",
+    document_id: "doc_1",
+    message: "Cảm biến là gì?",
+    mode: "explain",
+  });
+
+  assert.equal(answer.conversation_id, "conv_1");
+  assert.equal(answer.citations[0].chunk_id, "doc_1:3");
+  assert.equal(calls[0].method, "POST");
+  assert.match(calls[0].url, /\/api\/courses\/course_1\/assistant\/chat$/);
+  assert.match(calls[0].body ?? "", /"document_id":"doc_1"/);
+  assert.match(calls[0].body ?? "", /"mode":"explain"/);
+});
+
+test("assistant conversation list, detail and delete are learner scoped", async () => {
+  const calls: Array<{ url: string; method: string }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    calls.push({ url, method });
+    if (method === "DELETE") {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: { deleted: true, conversation_id: "conv_1" },
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes("/conversations/conv_1")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            conversation_id: "conv_1",
+            course_id: "course_1",
+            learner_id: "learner_1",
+            document_id: null,
+            created_at: "2026-12-16T10:00:00Z",
+            updated_at: "2026-12-16T10:01:00Z",
+            message_count: 2,
+            messages: [],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: [
+          {
+            conversation_id: "conv_1",
+            course_id: "course_1",
+            learner_id: "learner_1",
+            document_id: "doc_1",
+            created_at: "2026-12-16T10:00:00Z",
+            updated_at: "2026-12-16T10:01:00Z",
+            message_count: 2,
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const client = createQuizForgeClient(mockFetch);
+  const conversations = await client.listConversations("course_1", "learner_1");
+  assert.equal(conversations[0].document_id, "doc_1");
+
+  const detail = await client.getConversation(
+    "course_1",
+    "conv_1",
+    "learner_1"
+  );
+  assert.equal(detail.message_count, 2);
+
+  const deleted = await client.deleteConversation(
+    "course_1",
+    "conv_1",
+    "learner_1"
+  );
+  assert.equal(deleted.deleted, true);
+
+  assert.deepEqual(calls, [
+    {
+      url: "/api/courses/course_1/assistant/conversations?learner_id=learner_1",
+      method: "GET",
+    },
+    {
+      url: "/api/courses/course_1/assistant/conversations/conv_1?learner_id=learner_1",
+      method: "GET",
+    },
+    {
+      url: "/api/courses/course_1/assistant/conversations/conv_1?learner_id=learner_1",
+      method: "DELETE",
+    },
+  ]);
+});
+
+test("assistant chat forwards an external abort as REQUEST_ABORTED", async () => {
+  const mockFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      });
+    });
+  }) as typeof fetch;
+
+  const client = createQuizForgeClient(mockFetch);
+  const controller = new AbortController();
+  const pending = client.assistantChat(
+    "course_1",
+    { learner_id: "learner_1", message: "hỏi" },
+    { signal: controller.signal }
+  );
+  const assertion = assert.rejects(pending, (err: unknown) => {
+    assert.ok(err instanceof QuizForgeApiError);
+    assert.equal(err.code, "REQUEST_ABORTED");
+    return true;
+  });
+  controller.abort();
+  await assertion;
+});
